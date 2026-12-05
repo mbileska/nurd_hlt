@@ -1643,6 +1643,73 @@ No held-out result is used to reselect the evaluated checkpoint. Original
 stuck scoring/plot jobs can be cancelled separately; cancellation is never
 automatic in this launcher.
 
+## Train3M ttbar holdout and injection test (`ttbar-test`)
+
+Use `slurm/launch_ttbar_test.sh UNIQUE_RUN_TAG` from a clean checkout. The
+launcher snapshots the source into the run directory and submits five jobs:
+CPU preparation, GPU AE, GPU single-NURD training, GPU scoring, CPU reporting.
+GPU jobs do not request a GPU model or partition. No previous checkpoint is used.
+
+- Preparation discards all outer-training ttbar. It reserves a fine-category
+  stratified 10% of the remaining outer-training rows for cut calibration;
+  neither model uses these rows, including for checkpoint selection. The outer
+  held-out split is partitioned into QCD + W/Z and the ttbar signal. The four
+  manifests use row indices into the existing tensors, check unique composite
+  IDs, and keep each original physics weight without rescaling. No 28-GB
+  dataset copy is made; reading a view does gather its selected tensors in RAM.
+- The fresh AE uses physics weights. The fresh single-NURD encoder uses the
+  seven non-ttbar decay targets, class-only clipped physics weighting, CE + 0.3
+  SupCon, and a conditional density-ratio critic. The information coefficient
+  ramps to 1 (5 warm-up + 10 ramp epochs, at least 15 full post-ramp epochs
+  before early stopping). Defaults: 100 AE epochs maximum; 40 encoder epochs
+  maximum, batch 1024, one critic update per encoder step, periodic checkpoints
+  every 5 epochs. `TTBAR_AE_EPOCHS`, `TTBAR_NURD_EPOCHS`, `TTBAR_BATCH`,
+  `TTBAR_CRITIC_STEPS`, and `TTBAR_TRAIN_TIME` are launch-time overrides.
+- MD uses **training QCD**. Full and physics-weighted AE-top-10% working
+  points are chosen on **all calibration backgrounds without ttbar** at a
+  default target of 1% of the **original non-ttbar background yield** in A
+  (`TTBAR_A_TARGET`). This is not the closure target: predicted/observed = 1
+  means closure. Cuts are frozen before scoring checking and ttbar. If no
+  calibration point meets acceptance and region ESS, the selection is reported
+  as invalid, without lowering the cuts' requirements or retuning on checking.
+- Checking reports background-mixture and QCD-only closure at the same cuts,
+  region counts/ESS and QCD composition, plus ttbar efficiency and yields in
+  each ABCD region and decay category. Injections use the same checking rows
+  at signal strengths 0, 1 (nominal), 100, 1000 and 10000. The final report gives
+  the raw ABCD estimate and a calibration-only correction κ; the recovered
+  fraction subtracts the background-only excess to show how much injected
+  signal the control regions absorb. This is a weighted simulation diagnostic,
+  not an observed significance or collision-data rediscovery.
+
+```bash
+cd /home/mb7126/nurd_hlt
+git fetch origin
+git switch ttbar-test
+git pull --ff-only origin ttbar-test
+export BASE=/scratch/gpfs/IOJALVO/mb7126/nurd_hlt
+RUN_TAG="train3m_single_nurd_lambda1_$(date +%Y%m%d_%H%M%S)"
+bash slurm/launch_ttbar_test.sh "$RUN_TAG"
+```
+
+Everything goes under `outputs/ttbar-test/$RUN_TAG/`: `inputs/`,
+`checkpoints/`, `logs/`, `scores/`, `code/`, and `evaluation/`. Look first at
+`evaluation/ttbar_holdout_summary.json` and `injections.csv` (if there is a valid
+calibration candidate). `evaluation/{full,ae_top10}/plots/` contains the usual
+closure/KDE/PCA plots with the ttbar overlay and background-only confusion
+matrices. The top-level evaluation also plots QCD reco kinematics and injection
+recovery when available.
+
+To browse existing flat outputs by study without breaking old paths:
+
+```bash
+python3 scripts/index_outputs.py "$BASE/outputs"
+ls "$BASE/outputs/_browse"
+column -ts $'\t' "$BASE/outputs/_browse/RUNS.tsv" | less -S
+```
+
+This creates categorized symlinks and regenerates the catalog. It does not
+move, rename or delete any original run or free scratch space.
+
 ## Repository map
 
 - `train_ae.py`, `train_hlt.py`: main training entry points; standalone fixed-budget

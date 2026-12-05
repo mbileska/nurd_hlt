@@ -134,6 +134,8 @@ def render_suite(data, names, report, grid, reference, output, signal=None, kde_
     context = report.get("plot_context", {})
     population = context.get("population", "AE-selected validation")
     point_label = context.get("point_label", "Fixed conditional threshold")
+    signal_name = context.get("signal_name", "TpTp")
+    signal_unit_weights = context.get("signal_unit_weights", True)
     output.mkdir(parents=True, exist_ok=False)
     ae, md, labels, weights, latent = (data[k] for k in ("ae", "md", "label", "weight", "latent"))
     original_plot_rows = len(ae)
@@ -227,8 +229,8 @@ def render_suite(data, names, report, grid, reference, output, signal=None, kde_
         histogram(ae[mask], md[mask], weights[mask], f"AE vs NURD — {name}", output / f"hist2d_{name}.png",
                   large_labels=True)
     if signal is not None:
-        histogram(signal["ae"], signal["md"], signal["weight"], "AE vs NURD — selected TpTp benchmark",
-                  output / "hist2d_TpTp.png", unit_signal=True, large_labels=True)
+        histogram(signal["ae"], signal["md"], signal["weight"], f"AE vs NURD — selected {signal_name} benchmark",
+                  output / f"hist2d_{signal_name}.png", unit_signal=signal_unit_weights, large_labels=True)
 
     for size, filename, large in ((HIST_SIZE, "hist2d_by_class_combined.png", False),
                                    (FIG_SIZE, "hist2d_pca_md_scatter.png", True)):
@@ -238,7 +240,7 @@ def render_suite(data, names, report, grid, reference, output, signal=None, kde_
             ax.scatter(ae[chosen], md[chosen], s=.3, alpha=.15, color=colors[label], label=name, rasterized=True)
         if signal is not None:
             ax.scatter(signal["ae"][signal_rows], signal["md"][signal_rows],
-                       s=.5, alpha=.4, color="tab:purple", label="TpTp", rasterized=True)
+                       s=.5, alpha=.4, color="tab:purple", label=signal_name, rasterized=True)
         decorate_score_axes(ax, point, f"AE vs PCA-MD — {population} (weighted display)",
                             large, large_labels=True)
         ax.legend(markerscale=10, fontsize=LEGEND_FS)
@@ -252,7 +254,7 @@ def render_suite(data, names, report, grid, reference, output, signal=None, kde_
     gx, gy = np.meshgrid(np.log10(xedges), np.log10(yedges))
     fig, ax = plt.subplots(figsize=FIG_SIZE)
     handles, skipped = [], []
-    for label, name in [*names.items(), *(([(-1, "TpTp")]) if signal is not None else [])]:
+    for label, name in [*names.items(), *(([(-1, signal_name)]) if signal is not None else [])]:
         if label == -1:
             x, y, w, color = signal["ae"], signal["md"], signal["weight"], "tab:purple"
         else:
@@ -288,7 +290,7 @@ def render_suite(data, names, report, grid, reference, output, signal=None, kde_
                    color=colors[label], label=name, rasterized=True)
     if signal is not None:
         ax.scatter(sig_pca[signal_rows, 0], sig_pca[signal_rows, 1], s=.5, alpha=.4,
-                   color="tab:purple", label="TpTp", rasterized=True)
+                   color="tab:purple", label=signal_name, rasterized=True)
     ax.set_xlabel("PCA Component 1", fontsize=FS)
     ax.set_ylabel("PCA Component 2", fontsize=FS)
     ax.set_title("NURD latent — PCA (physics-weighted training QCD fit)")
@@ -306,7 +308,7 @@ def render_suite(data, names, report, grid, reference, output, signal=None, kde_
                            color=colors[label], label=name, rasterized=True)
             if signal is not None:
                 ax.scatter(sig_white[signal_rows, first], sig_white[signal_rows, second],
-                           s=.5, alpha=.4, color="tab:purple", label="TpTp", rasterized=True)
+                           s=.5, alpha=.4, color="tab:purple", label=signal_name, rasterized=True)
             ax.set_xlabel(f"PCA Component {first + 1}", fontsize=FS)
             ax.set_ylabel(f"PCA Component {second + 1}", fontsize=FS)
             ax.tick_params(axis="both", labelsize=TICK_FS)

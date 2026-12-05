@@ -50,6 +50,14 @@ def load_hlt_sample(path, *, mmap_mode: str = "c") -> Mapping[str, Any]:
     arrays = manifest.get("arrays")
     if not isinstance(arrays, Mapping):
         raise ValueError(f"HLT manifest {path} has no array mapping.")
+    # Optional logical selection keeps the large production arrays on disk
+    # once. Selected tensors are gathered into RAM, never written back.
+    rows = manifest.get("row_indices")
+    if rows is not None:
+        rows = np.load(path.parent / rows, allow_pickle=False)
+        if (rows.ndim != 1 or rows.dtype.kind not in "iu" or not len(rows)
+                or rows[0] < 0 or np.any(rows[1:] <= rows[:-1])):
+            raise ValueError(f"{path}: row_indices must be nonempty, sorted, unique integer rows")
 
     output: Dict[str, Any] = {}
     for key, specification in arrays.items():
@@ -77,6 +85,10 @@ def load_hlt_sample(path, *, mmap_mode: str = "c") -> Mapping[str, Any]:
             raise ValueError(
                 f"Array {key!r} has dtype {array.dtype}, expected "
                 f"{expected_dtype}.")
+        if rows is not None:
+            if array.ndim == 0 or int(rows[-1]) >= len(array):
+                raise ValueError(f"{path}: row_indices exceed source array {key!r}")
+            array = array[rows]
         output[str(key)] = torch.from_numpy(array)
 
     missing = [key for key in REQUIRED_SAMPLE_KEYS if key not in output]
