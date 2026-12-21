@@ -40,6 +40,9 @@ def read_role(inputs, prep, name):
     role = inputs / name
     sample = load_hlt_sample(role / "sample.json")
     w, metadata = aligned_weights(role / "weights.npz", sample)
+    if prep.get("charged_neutral_input_view") and (
+            sample["manifest_metadata"].get("input_view") != prep["charged_neutral_input_view"]["protocol"]):
+        raise ValueError(f"Role {name} is not the frozen charged/neutral input view")
     expected = prep["roles"][name]
     labels = set(sample["label"].unique().tolist())
     correct_labels = {TTBAR} if name == "ttbar_signal" else {0, 1, 3}
@@ -132,11 +135,13 @@ def score_role(sample, w, model, ae, payload, reference, args, signal=False, cac
     md = np.square((z - mean) @ whitening).sum(1)
     if not np.isfinite(ae_scores).all() or not np.isfinite(md).all():
         raise ValueError("Nonfinite inference scores; refusing to silently drop rows")
-    jets = sample["obj"][:, :10, 0].numpy()
     data = {"ae": ae_scores, "md": md, "weight": w, "latent": z,
             "event_id": sample["event_id"].numpy(), "parent": sample["label"].numpy(),
-            "category": sample["background_category"].numpy(), "jet_pt": jets[:, 0].copy(),
-            "ht10": ht10(sample)}
+            "category": sample["background_category"].numpy()}
+    if getattr(args, "charged_neutral", False):
+        data.update({k: sample[k].numpy() for k in ("neutral_count", "charged_count", "neutral_pt_sum")})
+    else:
+        data.update(jet_pt=sample["obj"][:, 0, 0].numpy().copy(), ht10=ht10(sample))
     if getattr(args, "frozen_ae_threshold", None) is not None:
         data["pf_occupancy"] = pf_occupancy(sample, rows)
     if not signal:
@@ -162,9 +167,30 @@ def frozen_ae_scores(args, role, sample, weight):
     return scores
 
 
+def additional_working_points(calibration, ae_cuts, acceptance, minimums, one_axis_names):
+    total = float(calibration["weight"].sum())
+    additional_plans, one_axis_cuts = {}, {}
+    subsets = {name: select(calibration, cut) for name, cut in ae_cuts.items()}
+    for target in sorted({.5 * acceptance, acceptance, 2 * acceptance}):
+        if not 0 < target < 1:
+            continue
+        key = str(target)
+        if target != acceptance:
+            additional_plans[key] = {name: choose_cuts(data, total, target, minimums) for name, data in subsets.items()}
+        cuts = {}
+        for name, data in subsets.items():
+            denominator = data["weight"].sum()
+            fraction = target * total / denominator if denominator > 0 else np.inf
+            cuts[name] = {axis: float(quantile(data[axis], data["weight"], 1 - fraction))
+                          for axis in one_axis_names} if 0 < fraction < 1 else {}
+        one_axis_cuts[key] = cuts
+    return {"additional_plans": additional_plans, "one_axis_cuts": one_axis_cuts}
+
+
 def score(args):
     prep = json.loads((args.inputs / "preparation.json").read_text())
-    if prep["protocol"] != PROTOCOL:
+    charged_neutral = getattr(args, "charged_neutral", False)
+    if prep["protocol"] != PROTOCOL or charged_neutral != bool(prep.get("charged_neutral_input_view")):
         raise ValueError("Wrong preparation protocol")
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -212,25 +238,20 @@ def score(args):
               "signal_and_checking_used_for_cut_selection": False, "selected_epoch": payload["epoch"],
               "class_names": pre["target_class_names"], "ae_sha256": file_sha256(args.ae),
               "model_sha256": file_sha256(args.model), "code_commit": args.code_commit}
-    if probes is not None:
-        extra_plans = {str(target): {k: choose_cuts(select(calibration, cut), total, target, args.minimums)
-                                     for k, cut in ae_cuts.items()}
-                       for target in (.5 * args.acceptance, 2 * args.acceptance) if target < 1}
-        # All choices are made before opening background checking or ttbar.
-        one_axis = {}
-        for target in (*map(float, extra_plans), args.acceptance):
-            one_axis[str(target)] = {}
-            for k, cut in ae_cuts.items():
-                subset = select(calibration, cut)
-                denominator = subset["weight"].sum()
-                fraction = target * total / denominator if denominator > 0 else np.inf
-                one_axis[str(target)][k] = {axis: float(quantile(subset[axis], subset["weight"], 1 - fraction))
-                                          for axis in ("ae", "md", "ht10")} if 0 < fraction < 1 else {}
-        frozen.update(AE_threshold_source="reused_ttbar_holdout", QCD_training_probes=probes,
-                      additional_plans=extra_plans, one_axis_cuts=one_axis,
+    if probes is not None or charged_neutral:
+        axes = ("ae", "md") if charged_neutral else ("ae", "md", "ht10")
+        frozen.update(additional_working_points(calibration, ae_cuts, args.acceptance, args.minimums, axes),
                       pf_input_mode=payload["config"].get("pf_input_mode", "standard"),
                       tail_lambda_info=payload["config"].get("tail_lambda_info", 0.),
                       selected_validation_metrics=payload["validation_metrics"])
+    if probes is not None:
+        frozen.update(AE_threshold_source="reused_ttbar_holdout", QCD_training_probes=probes)
+    if charged_neutral:
+        cut = ae_cuts["ae_top10"]
+        frozen.update(AE_threshold_source="physics_weighted_background_calibration_90th_percentile",
+                      charged_neutral_input_view=prep["charged_neutral_input_view"],
+                      AE_tail_calibration_weighted_retention=float(calibration["weight"][calibration["ae"] >= cut].sum() / total),
+                      AE_tail_calibration_weighted_tie_fraction=float(calibration["weight"][calibration["ae"] == cut].sum() / total))
     write_json(args.output / "frozen_plan.json", finite_report(frozen))
     np.savez_compressed(args.output / "calibration.npz", **calibration)
     print("Frozen plan saved. Opening outer checking and ttbar roles now.", flush=True)
@@ -384,6 +405,8 @@ def report(args):
         confusion_plots(metrics, names, folder / "plots")
         result = {"background_closure": closure, "classification": metrics, "status": "no_valid_calibration_point",
                   "signal_selected_fraction_of_full_outer_test": float(sig["weight"].sum() / signal["weight"].sum())}
+        if frozen.get("charged_neutral_input_view"):
+            result["background_selected_fraction_of_full_outer_test"] = float(bg["weight"].sum() / check["weight"].sum())
         if "QCD_training_probes" in frozen:
             q = bg["parent"] == 1
             result["QCD_checking_hardness_probes"] = {
@@ -420,7 +443,8 @@ def report(args):
                           **row} for row in result["injections"])
         write_json(folder / "evaluation_summary.json", finite_report(result))
         results[selection] = result
-    plot_kinematics(cal, check, args.output)
+    if not frozen.get("charged_neutral_input_view"):
+        plot_kinematics(cal, check, args.output)
     if table:
         with (args.output / "injections.csv").open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(table[0]))

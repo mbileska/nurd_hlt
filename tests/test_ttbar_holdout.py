@@ -1,6 +1,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -8,7 +9,8 @@ import numpy as np
 import pytest
 import torch
 
-from scripts import evaluate_ttbar_holdout as evaluation, run_split_inputs as split
+from scripts import evaluate_ttbar_holdout as evaluation, run_charged_neutral as objects, run_split_inputs as split
+from scripts.convert_background_nanoaod import CHARGED_NEUTRAL
 from scripts.index_outputs import make_index
 from scripts.prepare_ttbar_holdout import ROLES, aligned_weights, disjoint_ids, prepare
 from utils.hlt_data import MANIFEST_FORMAT, load_hlt_sample
@@ -88,7 +90,7 @@ def test_mixture_calibration_uses_full_population_denominator():
     assert evaluation.choose_cuts(tail, full, .01, (20, 20, 20, 20))["candidate"] is None
 
 
-def test_fresh_training_score_and_report_smoke(tmp_path, monkeypatch):
+def fresh_reference_run(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     source = production_fixture(tmp_path / "converted_v1")
     inputs = tmp_path / "inputs"
@@ -121,6 +123,11 @@ def test_fresh_training_score_and_report_smoke(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluation, "read_role", audited_read)
     torch.set_num_threads(1)
     evaluation.score(args)
+    return source, scores, real
+
+
+def test_fresh_training_score_and_report_smoke(tmp_path, monkeypatch):
+    _, scores, _ = fresh_reference_run(tmp_path, monkeypatch)
     assert set(evaluation.load_npz(scores / "ttbar_signal.npz")["parent"]) == {2}
     assert len(json.loads((scores / "frozen_plan.json").read_text())["class_names"]) == 7
     report = tmp_path / "evaluation"
@@ -161,6 +168,56 @@ def test_fresh_training_score_and_report_smoke(tmp_path, monkeypatch):
     assert result["frozen_AE_threshold"] == d["AE_thresholds"]["ae_top10"]
     assert any(point["method"] == "ae_only" for point in result["rows"])
     assert (run / "comparison/matched_acceptance_comparison.png").is_file()
+
+
+def test_charged_neutral_no_ttbar_shared_split_smoke(tmp_path, monkeypatch):
+    original, scores, real = fresh_reference_run(tmp_path, monkeypatch)
+    source = tmp_path / "charged_neutral_converted"
+    shutil.copytree(original, source)
+    # Reuse the synthetic production IDs and physics weights with independent
+    # neutral-only energy cells and charged-only candidate payloads.
+    for partition in ("train", "test"):
+        path = source / partition / "sample.json"
+        manifest = json.loads(path.read_text())
+        manifest["metadata"] = {"input_view": CHARGED_NEUTRAL}
+        pf = np.load(path.parent / "pf.npy")
+        obj = np.log1p(np.load(path.parent / "obj.npy"))
+        n = len(pf)
+        view = {"obj": obj, "neutral_pt_sum": np.expm1(obj).sum((1, 2)), "charged_pt_sum": pf[..., 0].sum(1),
+                "neutral_count": np.full(n, 4, dtype=np.int32), "charged_count": np.full(n, 6, dtype=np.int32),
+                "excluded_count": np.zeros(n, dtype=np.int32), "excluded_pt_sum": np.zeros(n, dtype=np.float32)}
+        for key, value in view.items():
+            np.save(path.parent / f"{key}.npy", value)
+            manifest["arrays"][key] = {"path": f"{key}.npy", "shape": list(value.shape), "dtype": str(value.dtype)}
+        path.write_text(json.dumps(manifest))
+    (source / "conversion_report.json").write_text(json.dumps({"input_view": {
+        "protocol": CHARGED_NEUTRAL, "charged_cap": 6, "no_original_jets_or_met": True, "split_before_any_tensor_cap": True,
+        "abs_charged_pdg_ids": [11, 13, 211], "abs_neutral_pdg_ids": [22, 130]}}))
+    object_run = tmp_path / "objects"
+    object_run.mkdir()
+    objects.prepare(object_run, source, tmp_path, 1.)
+    objects.train_ae(object_run, epochs=1, batch_size=64)
+    objects.train(object_run, "object-split-test")
+    def read_object_role(inputs, prep, role):
+        if role in ("background_check", "ttbar_signal"):
+            assert (object_run / "scores/frozen_plan.json").is_file()
+        return real(inputs, prep, role)
+
+    monkeypatch.setattr(evaluation, "read_role", read_object_role)
+    objects.score(object_run, argparse.Namespace(device="cpu", batch_size=64, commit="object-split-test"))
+    objects.report(object_run, kde_grid=10)
+    evaluation_dir = object_run / "evaluation"
+    assert not (evaluation_dir / "qcd_reco_kinematics.png").exists()
+    neutral_summary = json.loads((evaluation_dir / "ttbar_holdout_summary.json").read_text())
+    assert neutral_summary["AE_threshold_source"] == "physics_weighted_background_calibration_90th_percentile"
+    old_cut = json.loads((scores / "frozen_plan.json").read_text())["AE_thresholds"]["ae_top10"]
+    assert neutral_summary["AE_thresholds"]["ae_top10"] != old_cut
+    rows = json.loads((evaluation_dir / "matched_acceptance.json").read_text())["rows"]
+    assert {"ae_only", "md_only", "abcd"}.issubset(row["method"] for row in rows)
+    role_manifest = object_run / "inputs/background_train/sample.json"
+    role_manifest.write_text(role_manifest.read_text() + "\n")
+    with pytest.raises(ValueError, match="frozen manifest"):
+        objects.check_contract(object_run)
 
 
 def test_output_index_preserves_existing_paths_and_is_repeatable(tmp_path):

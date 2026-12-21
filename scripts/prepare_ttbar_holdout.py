@@ -45,8 +45,11 @@ def write_view(source, output, sample, weights, rows, role):
     directory = output / role
     directory.mkdir()
     np.save(directory / "rows.npy", rows, allow_pickle=False)
+    metadata = {"protocol": PROTOCOL, "role": role, "source": str(source)}
+    if "input_view" in template.get("metadata", {}):
+        metadata["input_view"] = template["metadata"]["input_view"]
     write_json(directory / "sample.json", {"format": MANIFEST_FORMAT, "arrays": arrays,
-               "row_indices": "rows.npy", "metadata": {"protocol": PROTOCOL, "role": role, "source": str(source)}})
+               "row_indices": "rows.npy", "metadata": metadata})
     ids = sample["event_id"].numpy()[rows]
     w = weights[rows]
     np.savez_compressed(directory / "weights.npz", weights=w, event_id=ids, weight_scope="all_events")
@@ -58,9 +61,9 @@ def write_view(source, output, sample, weights, rows, role):
             "categories": {int(k): int((categories == k).sum()) for k in np.unique(categories)}}
 
 
-def prepare(converted, output, seed=42, calibration_fraction=.1):
+def prepare(converted, output, seed=42, calibration_fraction=.1, *, validated_object_views=False):
     converted = converted.resolve()
-    if not (converted / "FULL_VALIDATION_PASSED").is_file():
+    if not validated_object_views and not (converted / "FULL_VALIDATION_PASSED").is_file():
         raise FileNotFoundError("Expected validated converted_v1 (FULL_VALIDATION_PASSED)")
     paths = {k: converted / k / "sample.json" for k in ("train", "test")}
     samples = {k: load_hlt_sample(path) for k, path in paths.items()}

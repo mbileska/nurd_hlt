@@ -425,6 +425,11 @@ def validate_ae_training_contract(ae_checkpoint, preprocessing):
         raise ValueError(
             "AE checkpoint generator weights do not match --gen_weight_path. "
             "The AE and NURD stages must use the same aligned physics weights.")
+    split = ae_checkpoint.get("split", {})
+    if split.get("strategy") == "shared_decay_weight_balanced":
+        for key in ("train_indices", "validation_indices"):
+            if key not in preprocessing["split"] or not _tensor_equal(split[key], preprocessing["split"][key]):
+                raise ValueError("Shared AE/NURD fit and validation rows do not match")
 
 
 def _tensor_equal(left, right) -> bool:

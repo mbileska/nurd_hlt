@@ -25,6 +25,14 @@ import numpy as np
 
 MANIFEST_FORMAT = "nurd_hlt_numpy_v1"
 PF_SIZE = 400
+CHARGED_NEUTRAL = "charged_neutral_v1"
+CHARGED_IDS = (11, 13, 211)
+NEUTRAL_IDS = (22, 130)
+VIEW_BRANCHES = (
+    "run", "luminosityBlock", "event", "Background_sample", "Background_category",
+    "ScoutingParticle_pt", "ScoutingParticle_eta", "ScoutingParticle_phi",
+    "ScoutingParticle_dxy", "ScoutingParticle_dxysig", "ScoutingParticle_pdgId",
+)
 OBJECT_SLOTS = {
     "ScoutingPFJet": (0, 10, 0),
     "ScoutingMuonVtx": (10, 4, 1),
@@ -130,16 +138,20 @@ def _event_id_sha256(event_id: np.ndarray) -> str:
     return digest.hexdigest()
 
 
-def _open_split_arrays(directory: Path, n_events: int):
+def _open_split_arrays(directory: Path, n_events: int, pf_size=PF_SIZE, object_split=False):
     directory.mkdir(parents=True, exist_ok=False)
     definitions = {
-        "pf": ((n_events, PF_SIZE, 7), np.float32),
+        "pf": ((n_events, pf_size, 7), np.float32),
         "obj": ((n_events, 23, 4), np.float32),
         "label": ((n_events,), np.int64),
         "event_id": ((n_events, 4), np.int64),
         "background_sample": ((n_events,), np.int8),
         "background_category": ((n_events,), np.int16),
     }
+    if object_split:
+        definitions.update({key: ((n_events,), dtype) for key, dtype in (
+            ("neutral_count", np.int32), ("charged_count", np.int32), ("excluded_count", np.int32),
+            ("neutral_pt_sum", np.float32), ("charged_pt_sum", np.float32), ("excluded_pt_sum", np.float32))})
     return {
         key: np.lib.format.open_memmap(
             directory / f"{key}.npy", mode="w+", dtype=dtype, shape=shape)
@@ -200,6 +212,42 @@ def _convert_pf(ak, arrays):
         total_scalar_pt, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     retained_scalar_pt = pf[:, :, 0].sum(axis=1, dtype=np.float64)
     return pf, counts, int(invalid.sum()), total_scalar_pt, retained_scalar_pt
+
+
+def charged_neutral_views(ak, arrays, charged_cap):
+    """Partition the *jagged* PF collection before independent view construction."""
+    prefix = "ScoutingParticle"
+    fields = ("pt", "eta", "phi", "dxy", "dxysig", "pdgId")
+    pt, eta, phi, dxy, sig, pid = (arrays[f"{prefix}_{field}"] for field in fields)
+    valid = np.isfinite(pt) & np.isfinite(eta) & np.isfinite(phi) & (pt > 0)
+    charge_mask = valid & ((abs(pid) == 11) | (abs(pid) == 13) | (abs(pid) == 211))
+    neutral_mask = valid & ((abs(pid) == 22) | (abs(pid) == 130))
+    if ak.any(charge_mask & neutral_mask):
+        raise RuntimeError("Overlapping input views")
+    # A charged slot is never displaced by a neutral candidate, and vice versa.
+    charged = {f"{prefix}_{f}": arrays[f"{prefix}_{f}"][charge_mask] for f in fields}
+    columns, charged_count = _padded_sorted(ak, charged, prefix, fields, charged_cap)
+    pf = np.stack([*columns[:5], (columns[0] > 0).astype(np.float32), columns[5]], axis=-1)
+    np.nan_to_num(pf, copy=False, nan=0., posinf=0., neginf=0.)
+
+    # Fixed, event-independent calorimeter-style grid. No jets, MET, leading
+    # charged particle, shared pT denominator, or acceptance fitted on data.
+    # Eta edge bins also include overflow outside [-5, 5].
+    eta_idx = np.clip(np.floor((ak.to_numpy(ak.flatten(eta[neutral_mask])) + 5.) * (23 / 10.)), 0, 22).astype(int)
+    phi_rel = np.remainder(ak.to_numpy(ak.flatten(phi[neutral_mask])).astype(np.float64) + np.pi, 2 * np.pi)
+    phi_idx = np.minimum((phi_rel * (4 / (2 * np.pi))).astype(int), 3)
+    neutral_pt = ak.to_numpy(ak.flatten(pt[neutral_mask])).astype(np.float64, copy=False)
+    neutral_count = ak.to_numpy(ak.num(pt[neutral_mask])).astype(np.int32)
+    event_row = np.repeat(np.arange(len(pt)), neutral_count)
+    flow = np.bincount(event_row * 92 + eta_idx * 4 + phi_idx, weights=neutral_pt,
+                       minlength=len(pt) * 92).reshape(-1, 23, 4)
+    excluded_mask = valid & ~(charge_mask | neutral_mask)
+    pt_sum = lambda mask: ak.to_numpy(ak.sum(ak.values_astype(pt[mask], np.float64), axis=1)).astype(np.float32)
+    return {"pf": pf, "obj": np.log1p(flow).astype(np.float32),
+            "neutral_count": neutral_count, "charged_count": charged_count.astype(np.int32),
+            "excluded_count": ak.to_numpy(ak.num(pt[excluded_mask])).astype(np.int32),
+            "neutral_pt_sum": flow.sum((1, 2)).astype(np.float32),
+            "charged_pt_sum": pt_sum(charge_mask), "excluded_pt_sum": pt_sum(excluded_mask)}
 
 
 def _convert_objects(ak, arrays):
@@ -311,7 +359,11 @@ def main(argv=None):
     parser.add_argument("--max-files", type=int, default=-1)
     parser.add_argument("--expected-files", type=int, default=-1)
     parser.add_argument("--expected-events", type=int, default=-1)
+    parser.add_argument("--charged-neutral", action="store_true", help="Use uncapped raw PF to make disjoint views")
+    parser.add_argument("--charged-cap", type=int, default=128)
     args = parser.parse_args(argv)
+    if args.charged_neutral and args.charged_cap < 2:
+        parser.error("--charged-cap must be at least 2")
 
     try:
         import awkward as ak
@@ -374,8 +426,9 @@ def main(argv=None):
     categories = categories_full[:n_events]
     test_mask = stratified_test_mask(categories, args.test_fraction, args.seed)
     split_masks = {"train": ~test_mask, "test": test_mask}
+    pf_size = args.charged_cap if args.charged_neutral else PF_SIZE
     split_arrays = {
-        name: _open_split_arrays(output_dir / name, int(mask.sum()))
+        name: _open_split_arrays(output_dir / name, int(mask.sum()), pf_size, args.charged_neutral)
         for name, mask in split_masks.items()
     }
     positions = {"train": 0, "test": 0}
@@ -393,8 +446,9 @@ def main(argv=None):
     }
     offset = 0
     tree_paths = [f"{path}:Events" for path in inputs]
+    expressions = list(VIEW_BRANCHES) if args.charged_neutral else ROOT_BRANCHES
     for arrays in uproot.iterate(
-            tree_paths, expressions=ROOT_BRANCHES, step_size=args.step_size,
+            tree_paths, expressions=expressions, step_size=args.step_size,
             library="ak", how=dict):
         chunk_size = len(arrays["event"])
         stop = offset + chunk_size
@@ -415,15 +469,24 @@ def main(argv=None):
         if not np.array_equal(root_categories, categories[offset:stop]):
             raise ValueError(f"Background_category mismatch in rows {offset}:{stop}.")
 
-        (pf, pf_counts, invalid_pdg, pf_total_scalar_pt,
-         pf_retained_scalar_pt) = _convert_pf(ak, arrays)
-        obj, object_counts = _convert_objects(ak, arrays)
+        if args.charged_neutral:
+            views = charged_neutral_views(ak, arrays, pf_size)
+            pf, obj = views["pf"], views["obj"]
+            pf_counts = views["charged_count"]
+            pf_total_scalar_pt = views["charged_pt_sum"]
+            pf_retained_scalar_pt = pf[..., 0].sum(1, dtype=np.float64)
+            invalid_pdg, object_counts = 0, {}
+        else:
+            (pf, pf_counts, invalid_pdg, pf_total_scalar_pt,
+             pf_retained_scalar_pt) = _convert_pf(ak, arrays)
+            obj, object_counts = _convert_objects(ak, arrays)
+            views = {"pf": pf, "obj": obj}
         labels = labels_from_samples(root_samples)
         if not np.isfinite(pf).all() or not np.isfinite(obj).all():
             raise ValueError(f"Non-finite converted tensor in rows {offset}:{stop}.")
 
-        stats["pf_events_truncated"] += int((pf_counts > PF_SIZE).sum())
-        stats["pf_candidates_dropped"] += int(np.maximum(pf_counts - PF_SIZE, 0).sum())
+        stats["pf_events_truncated"] += int((pf_counts > pf_size).sum())
+        stats["pf_candidates_dropped"] += int(np.maximum(pf_counts - pf_size, 0).sum())
         stats["pf_max_candidates"] = max(stats["pf_max_candidates"], int(pf_counts.max()))
         stats["invalid_active_pdg_ids_replaced"] += invalid_pdg
         stats["pf_total_scalar_pt"] += float(pf_total_scalar_pt.sum())
@@ -437,8 +500,7 @@ def main(argv=None):
                 stats["object_max_candidates"][prefix], int(counts.max()))
 
         chunk_values = {
-            "pf": pf,
-            "obj": obj,
+            **views,
             "label": labels,
             "event_id": root_ids,
             "background_sample": root_samples.astype(np.int8),
@@ -490,6 +552,9 @@ def main(argv=None):
                 "10 PF jets, 4 vertex muons, 4 electrons, 4 photons, 1 MET; "
                 "each [pt,eta,phi,type]"),
         }
+        if args.charged_neutral:
+            split_metadata.update(input_view=CHARGED_NEUTRAL, pf_contract=f"{pf_size} charged-only PF slots after split",
+                                  object_contract="23 eta x 4 phi cells of log1p(sum neutral PF pT); eta overflow included")
         _write_manifest(output_dir / name, split_arrays[name], split_metadata)
         manifests[name] = f"{name}/sample.json"
         split_reports[name] = {
@@ -527,6 +592,10 @@ def main(argv=None):
         "splits": split_reports,
         "truncation": stats,
     }
+    if args.charged_neutral:
+        report["input_view"] = {"protocol": CHARGED_NEUTRAL, "charged_cap": pf_size,
+                                "abs_charged_pdg_ids": CHARGED_IDS, "abs_neutral_pdg_ids": NEUTRAL_IDS,
+                                "split_before_any_tensor_cap": True, "no_original_jets_or_met": True}
     (output_dir / "conversion_report.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8")
     (output_dir / ".conversion_incomplete").unlink()

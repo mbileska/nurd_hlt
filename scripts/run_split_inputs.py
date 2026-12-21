@@ -166,8 +166,10 @@ def comparison_rows(arm, frozen, cal, bg, sig):
 
 def comparison_plot(rows, output):
     fig, axes = plt.subplots(2, 2, figsize=(10, 7), layout="constrained")
+    arms = list(dict.fromkeys(r["arm"] for r in rows))
+    baseline_arm = "standard" if "standard" in arms else arms[0]
     for i, selection in enumerate(("full", "ae_top10")):
-        for arm in dict.fromkeys(r["arm"] for r in rows):
+        for arm in arms:
             sub = sorted((r for r in rows if r["arm"] == arm and r["selection"] == selection
                           and r["method"] == "abcd" and r["checking_valid"]), key=lambda r: r["target"])
             if not sub:
@@ -176,9 +178,9 @@ def comparison_plot(rows, output):
             axes[i, 0].errorbar(eff, [r["predicted_over_observed"] for r in sub],
                                 yerr=[r["ratio_error"] for r in sub], marker="o", capsize=3, label=arm)
             axes[i, 1].plot(eff, [100 * r["ttbar_efficiency"] for r in sub], "o-", label=arm)
-        for method in ("ae_only", "ht10_only"):
+        for method in ("ae_only", "md_only", "ht10_only"):
             # Use explicit marker series; matched 1D cuts do not enter closure.
-            selected = [r for r in rows if r["arm"] == "standard" and r["selection"] == selection
+            selected = [r for r in rows if r["arm"] == baseline_arm and r["selection"] == selection
                         and r["method"] == method and r["calibration_matched"]]
             if selected:
                 axes[i, 1].plot([100 * r["checking_efficiency"] for r in selected],

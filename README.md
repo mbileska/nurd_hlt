@@ -1770,6 +1770,78 @@ The axes remain AE versus a single QCD MD. Results go to
 overrides the 48h walltime request. This tests the addition of a tail critic,
 not equal-total-regularization specialization, and reuses already inspected MC.
 
+### Disjoint charged/neutral object views
+
+This is a separate opt-in experiment, not the relative-feature ablation
+above. It **cannot** use `converted_v1`: the combined top-400 stage there lets
+one view displace particles in the other. The new conversion reads the same
+original NanoAOD and verifies every row against the canonical weight product.
+It splits the stored jagged PF candidates first. The AE sees 23×4 fixed
+eta–phi cells of `log1p(sum neutral pT)` (photons and neutral hadrons, IDs
+22 and 130). The encoder sees only charged PF candidates (absolute IDs 11,
+13, 211) with the relative topology transform, capped at 128 *after* the split.
+Unassigned IDs such as 0/1/2 go into neither view and their prevalence is
+audited. Neither view gets original all-PF jets, MET or a common normalization.
+The charged token budget differs from the old 400-PF control for this pilot;
+the audit reports its weighted truncation and retained charged pT. The split
+does not remove shared physics or any selections already made upstream of
+the stored NanoAOD candidates.
+
+From Della, copy the opt-in converter under a **new** name and the two batch
+files to the existing Falcon CMSSW area:
+
+```bash
+cd /home/mb7126/nurd_hlt
+git switch split_inputs
+git pull --ff-only origin split_inputs
+FALCON=mbileska@login.hep.wisc.edu
+REMOTE_WORK=/afs/hep.wisc.edu/user/mbileska/axo_sample_work/CMSSW_16_1_0_pre4/src/DPGAnalysis/L1TNanoAOD/test/axoScoutingNano
+scp scripts/convert_background_nanoaod.py "$FALCON:$REMOTE_WORK/convert_charged_neutral_v1.py"
+scp scripts/run_charged_neutral_conversion_falcon.sh scripts/charged_neutral_falcon.sub "$FALCON:$REMOTE_WORK/"
+ssh "$FALCON" "cd '$REMOTE_WORK' && condor_submit charged_neutral_falcon.sub"
+```
+
+After Condor exits successfully, check the conversion log and copy the
+completed directory (~10 GB) to Della. Use a fresh destination for incomplete
+or new conversions. None of this overwrites `converted_v1`.
+
+```bash
+export BASE=/scratch/gpfs/IOJALVO/mb7126/nurd_hlt
+export CN_CONVERTED="$BASE/data/train3M_v1/charged_neutral_v1"
+mkdir "$CN_CONVERTED" && scp -rp \
+  mbileska@login.hep.wisc.edu:/hdfs/store/user/mbileska/anomalyNano/2025/nurd_charged_neutral_v1/. \
+  "$CN_CONVERTED/"
+TAG="charged_neutral_$(date +%Y%m%d_%H%M%S)"
+bash slurm/launch_charged_neutral.sh audit "$TAG" latest
+```
+
+`latest` selects the original completed `ttbar-test` campaign; a full path
+can be supplied instead. The CPU audit refuses to proceed if any original
+role's event IDs, original physics weights, or class composition change. It
+checks inner fit/validation row hashes against the prior encoder and audits
+only those two populations (not calibration, checking, or signal). It reports
+weighted QCD ESS, empty and near-empty fractions, the excluded IDs, and
+charged pT retention in `outputs/split_inputs/$TAG/view_audit.json`.
+
+```bash
+cat "$BASE/outputs/split_inputs/$TAG/view_audit.json"
+# After inspecting the passing audit:
+bash slurm/launch_charged_neutral.sh train "$TAG"
+```
+
+Training uses a fresh physics-weighted neutral AE and a fresh single-NURD
+charged encoder, with the **same** model-fit and checkpoint-validation IDs.
+The seven non-ttbar classifier classes and original physics weights stay the
+same. Fit the latent MD reference on fit QCD only. On the disjoint background
+calibration role, define this AE's new physics-weighted top-10% threshold and
+the AE-only, MD-only and ABCD operating points. Freeze them before any checking
+or ttbar scores are read. Testing uses the same original outer checking and
+ttbar rows; these repeated MC diagnostics are not a fresh discovery test.
+No events are silently dropped for empty views. GPU jobs request one GPU
+without a GPU class or partition. `evaluation/` contains full and top-tail
+ABCD/KDE plots and `matched_acceptance.csv`/`.png` with the one- and two-axis
+results. Acceptance always refers to the original full background denominator.
+
 ## Repository map
 
 - `train_ae.py`, `train_hlt.py`: main training entry points; standalone fixed-budget

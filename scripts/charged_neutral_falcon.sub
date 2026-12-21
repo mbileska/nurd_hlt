@@ -1,0 +1,12 @@
+universe = vanilla
+initialdir = /afs/hep.wisc.edu/user/mbileska/axo_sample_work/CMSSW_16_1_0_pre4/src/DPGAnalysis/L1TNanoAOD/test/axoScoutingNano
+executable = /bin/bash
+arguments = run_charged_neutral_conversion_falcon.sh
+output = production_reports/charged_neutral_v1.out
+error = production_reports/charged_neutral_v1.err
+log = production_reports/charged_neutral_v1.condor.log
+request_cpus = 1
+request_memory = 8000MB
+request_disk = 20GB
+should_transfer_files = NO
+queue

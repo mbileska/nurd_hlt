@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from models.hlt_autoencoder import HLTAutoencoder
 from utils.hlt_data import load_hlt_sample
 from utils.hlt_ae_control import validate_roles
+from utils.hlt_targets import derive_target_labels
 from utils.hlt_weights import (
     AE_WEIGHTING_SCHEMES,
     effective_mass_by_class,
@@ -79,9 +80,13 @@ parser.add_argument("--local_testing", default=0,   type=int)
 parser.add_argument("--manualSeed", default=42,     type=int)
 parser.add_argument("--split_plan", default=None, type=str,
                     help="Opt-in explicit four-role AE split plan; legacy split remains default")
+parser.add_argument("--shared_decay_split", action="store_true",
+                    help="Use the same decay-stratified fit/validation split as decay8 NURD, not decay labels as features")
 parser.add_argument("--output_dir", default=None, type=str,
                     help="New output directory for a standalone control; must not already exist")
 args = parser.parse_args()
+if args.shared_decay_split and args.split_plan is not None:
+    parser.error("--shared_decay_split and --split_plan are mutually exclusive")
 
 if args.output_dir is not None and os.path.exists(args.output_dir):
     raise FileExistsError(f"Refusing to overwrite AE control directory: {args.output_dir}")
@@ -129,6 +134,8 @@ physics_weights, generator_metadata = load_generator_weights(
 )
 category_signature = (tensor_sha256(raw["background_category"][:len(labels)])
                       if args.split_plan is not None and "background_category" in raw else None)
+split_labels = (derive_target_labels(raw, "decay8", args.max_events)[0]
+                if args.shared_decay_split else labels)
 del raw
 
 # flatten first 4 features per candidate: [N, n_cands, 4] → [N, n_cands*4]
@@ -141,8 +148,10 @@ del obj
 
 split_metadata = {"strategy": "legacy_weight_balanced", "seed": args.manualSeed}
 if args.split_plan is None:
+    if args.shared_decay_split:
+        split_metadata["strategy"] = "shared_decay_weight_balanced"
     idx_tr, idx_val = stratified_split_indices(
-        labels, val_fraction=args.val_split, seed=args.manualSeed,
+        split_labels, val_fraction=args.val_split, seed=args.manualSeed,
         weights=physics_weights)
 else:
     plan = torch.load(args.split_plan, map_location="cpu", weights_only=False)
