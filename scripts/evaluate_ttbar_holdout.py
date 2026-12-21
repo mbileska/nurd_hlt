@@ -26,6 +26,7 @@ from scripts.standard_double_nurd_eval import class_metrics, confusion_plots, pr
 from scripts.study_tail_pilot_cuts import finish, recount
 from train_hlt import load_ae_checkpoint, validate_ae_training_contract
 from utils.hlt_data import load_hlt_sample
+from utils.hlt_split_diagnostics import fit_probe, probe_report, weighted_log_correlation
 from utils.hlt_targets import DECAY8_NAMES, checkpoint_target_labels
 from utils.hlt_weights import file_sha256, sample_signature, tensor_sha256
 
@@ -105,15 +106,27 @@ def load_models(args, train, meta):
         raise ValueError("Expected a fresh physics-weighted AE with no ttbar exposure")
     config_keys = ("embed_size", "latent_dim", "proj_dim", "num_heads", "num_layers", "dim_ff", "linear_dim", "dropout")
     model = HLTContrastiveModel(num_classes=len(label_map), num_tokens=train["pf"].shape[1],
+                                pf_input_mode=config.get("pf_input_mode", "standard"),
                                 **{key: config[key] for key in config_keys}).to(args.device)
     model.load_state_dict(payload["state_dict_model"])
     model.eval()
     return model, ae, payload
 
 
-def score_role(sample, w, model, ae, payload, reference, args, signal=False):
+def ht10(sample):
+    jets = sample["obj"][:, :10, 0].numpy()
+    return np.where(jets >= 30., jets, 0.).sum(1)
+
+
+def pf_occupancy(sample, rows):
+    pt = sample["pf"][..., 0]
+    return np.concatenate([(pt[part] > 0).sum(1).numpy() for part in torch.as_tensor(rows).split(2048)])
+
+
+def score_role(sample, w, model, ae, payload, reference, args, signal=False, cached_ae=None):
     rows = torch.arange(len(w))
-    ae_scores = infer_ae_scores(ae, payload["ae_scaler"], sample, rows, args.device, 4096)
+    ae_scores = (infer_ae_scores(ae, payload["ae_scaler"], sample, rows, args.device, 4096)
+                 if cached_ae is None else cached_ae)
     z = infer_latents(model, sample, rows, args.device, args.batch_size)
     mean, whitening = reference["mean"], reference["whitening"]
     md = np.square((z - mean) @ whitening).sum(1)
@@ -123,11 +136,30 @@ def score_role(sample, w, model, ae, payload, reference, args, signal=False):
     data = {"ae": ae_scores, "md": md, "weight": w, "latent": z,
             "event_id": sample["event_id"].numpy(), "parent": sample["label"].numpy(),
             "category": sample["background_category"].numpy(), "jet_pt": jets[:, 0].copy(),
-            "ht10": np.where(jets >= 30., jets, 0.).sum(1)}
+            "ht10": ht10(sample)}
+    if getattr(args, "frozen_ae_threshold", None) is not None:
+        data["pf_occupancy"] = pf_occupancy(sample, rows)
     if not signal:
         data["label"] = checkpoint_target_labels(sample, payload["preprocessing"]).numpy()
         data["probabilities"] = probabilities_from_latent(z, payload)
     return data
+
+
+def frozen_ae_scores(args, role, sample, weight):
+    cached = getattr(args, "frozen_ae_cache", None)
+    if cached is None:
+        return None
+    path = cached / f"{role}.npz"
+    if file_sha256(path) != args.frozen_ae_cache_hashes[path.name]:
+        raise ValueError(f"Changed source AE score cache for {role}")
+    with np.load(path, allow_pickle=False) as data:
+        if (not np.array_equal(data["event_id"], sample["event_id"].numpy())
+                or not np.array_equal(data["weight"], weight)):
+            raise ValueError(f"Source AE scores do not match {role} event IDs and physics weights")
+        scores = data["ae"]
+    if scores.shape != weight.shape:
+        raise ValueError(f"Source AE scores have the wrong shape for {role}")
+    return scores
 
 
 def score(args):
@@ -145,16 +177,31 @@ def score(args):
         raise ValueError("Checkpoint split must partition the new background training manifest")
     fit = fit[train["label"].numpy()[fit] == 1]
     print(f"Fitting weighted MD once on {len(fit):,} model-training QCD rows", flush=True)
-    mean, whitening = md_reference(model, train, fit, w, args.device, args.batch_size)
+    frozen_ae_threshold = getattr(args, "frozen_ae_threshold", None)
+    probes = None
+    if frozen_ae_threshold is None:
+        mean, whitening = md_reference(model, train, fit, w, args.device, args.batch_size)
+    else:
+        z = infer_latents(model, train, torch.as_tensor(fit), args.device, args.batch_size)
+        weights = w[fit] / w[fit].sum()
+        mean = (z * weights[:, None]).sum(0)
+        delta = z - mean
+        values, vectors = np.linalg.eigh((delta * weights[:, None]).T @ delta)
+        whitening = vectors / np.sqrt(np.maximum(values, 1e-6))
+        targets = {"log1p_ht10": np.log1p(ht10(train)[fit]),
+                   "log1p_pf_occupancy": np.log1p(pf_occupancy(train, fit))}
+        probes = {name: fit_probe(z, target, weights) for name, target in targets.items()}
     reference = {"mean": mean, "whitening": whitening}
     train_ids = train["event_id"].numpy().copy()
     del train, w
     gc.collect()
     cal, w, _ = read_role(args.inputs, prep, "background_calibration")
-    calibration = score_role(cal, w, model, ae, payload, reference, args)
+    calibration = score_role(cal, w, model, ae, payload, reference, args,
+                             cached_ae=frozen_ae_scores(args, "calibration", cal, w))
     del cal, w
     disjoint_ids(train_ids, calibration["event_id"])
-    ae_cuts = {"full": None, "ae_top10": float(quantile(calibration["ae"], calibration["weight"], .9))}
+    ae_cuts = {"full": None, "ae_top10": (float(quantile(calibration["ae"], calibration["weight"], .9))
+                                          if frozen_ae_threshold is None else frozen_ae_threshold)}
     total = float(calibration["weight"].sum())
     plans = {k: choose_cuts(select(calibration, cut), total, args.acceptance, args.minimums) for k, cut in ae_cuts.items()}
     args.output.mkdir(parents=True, exist_ok=False)
@@ -165,6 +212,25 @@ def score(args):
               "signal_and_checking_used_for_cut_selection": False, "selected_epoch": payload["epoch"],
               "class_names": pre["target_class_names"], "ae_sha256": file_sha256(args.ae),
               "model_sha256": file_sha256(args.model), "code_commit": args.code_commit}
+    if probes is not None:
+        extra_plans = {str(target): {k: choose_cuts(select(calibration, cut), total, target, args.minimums)
+                                     for k, cut in ae_cuts.items()}
+                       for target in (.5 * args.acceptance, 2 * args.acceptance) if target < 1}
+        # All choices are made before opening background checking or ttbar.
+        one_axis = {}
+        for target in (*map(float, extra_plans), args.acceptance):
+            one_axis[str(target)] = {}
+            for k, cut in ae_cuts.items():
+                subset = select(calibration, cut)
+                denominator = subset["weight"].sum()
+                fraction = target * total / denominator if denominator > 0 else np.inf
+                one_axis[str(target)][k] = {axis: float(quantile(subset[axis], subset["weight"], 1 - fraction))
+                                          for axis in ("ae", "md", "ht10")} if 0 < fraction < 1 else {}
+        frozen.update(AE_threshold_source="reused_ttbar_holdout", QCD_training_probes=probes,
+                      additional_plans=extra_plans, one_axis_cuts=one_axis,
+                      pf_input_mode=payload["config"].get("pf_input_mode", "standard"),
+                      tail_lambda_info=payload["config"].get("tail_lambda_info", 0.),
+                      selected_validation_metrics=payload["validation_metrics"])
     write_json(args.output / "frozen_plan.json", finite_report(frozen))
     np.savez_compressed(args.output / "calibration.npz", **calibration)
     print("Frozen plan saved. Opening outer checking and ttbar roles now.", flush=True)
@@ -173,7 +239,8 @@ def score(args):
         sample, w, _ = read_role(args.inputs, prep, role)
         ids.append(sample["event_id"].numpy().copy())
         print(f"Scoring {role}: {len(w):,} rows", flush=True)
-        data = score_role(sample, w, model, ae, payload, reference, args, signal=role == "ttbar_signal")
+        data = score_role(sample, w, model, ae, payload, reference, args, signal=role == "ttbar_signal",
+                          cached_ae=frozen_ae_scores(args, role, sample, w))
         np.savez_compressed(args.output / f"{role}.npz", **data)
         del sample, w, data
         gc.collect()
@@ -317,6 +384,16 @@ def report(args):
         confusion_plots(metrics, names, folder / "plots")
         result = {"background_closure": closure, "classification": metrics, "status": "no_valid_calibration_point",
                   "signal_selected_fraction_of_full_outer_test": float(sig["weight"].sum() / signal["weight"].sum())}
+        if "QCD_training_probes" in frozen:
+            q = bg["parent"] == 1
+            result["QCD_checking_hardness_probes"] = {
+                f"log1p_{name}": probe_report(frozen["QCD_training_probes"][f"log1p_{name}"],
+                    bg["latent"][q], np.log1p(bg[name][q]), bg["weight"][q])
+                for name in ("ht10", "pf_occupancy")}
+            result["QCD_checking_weighted_log1p_correlations"] = {
+                f"{x}_vs_{y}": weighted_log_correlation(bg[x][q], bg[y][q], bg["weight"][q])
+                for x, y in (("ae", "md"), ("ae", "ht10"), ("md", "ht10"), ("md", "pf_occupancy"),
+                             ("ht10", "pf_occupancy"))}
         if point is not None:
             background, ttbar = (region_stats(dataset, point) for dataset in (bg, sig))
             result.update(status="fixed_cuts_checked", background_by_parent={name: region_stats(
@@ -368,12 +445,14 @@ def main():
     p.add_argument("--acceptance", type=float, default=.01)
     p.add_argument("--injections", nargs="+", type=float, default=DEFAULT_INJECTIONS)
     p.add_argument("--code-commit", default="")
+    p.add_argument("--frozen-ae-threshold", type=float, default=None)
     a = p.parse_args()
     if a.phase == "score" and not all((a.inputs, a.ae, a.model)):
         p.error("score requires --inputs, --ae, --model")
     if a.phase == "report" and not a.scores:
         p.error("report requires --scores")
     if (min(a.threads, a.batch_size, *a.minimums) < 1 or a.kde_grid < 8 or not 0 < a.acceptance < 1
+            or (a.frozen_ae_threshold is not None and not np.isfinite(a.frozen_ae_threshold))
             or not all(np.isfinite(x) and x >= 0 for x in a.injections) or not {0., 1.}.issubset(a.injections)):
         p.error("Invalid inference/statistics settings; injections must include 0 and 1")
     torch.set_num_threads(a.threads)

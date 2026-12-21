@@ -1710,6 +1710,66 @@ column -ts $'\t' "$BASE/outputs/_browse/RUNS.tsv" | less -S
 This creates categorized symlinks and regenerates the catalog. It does not
 move, rename or delete any original run or free scratch space.
 
+## Split-inputs no-ttbar ablation (`split_inputs`)
+
+Start from a completed **original no-ttbar** campaign above. The pilot trains
+two fresh single-NURD encoders: `standard` (historical PF preprocessing) and
+`topology`. It copies the source training hyperparameters, seed and schedule;
+verifies the train/validation split; and reuses the same physics-weighted AE,
+event IDs, original physics weights and saved AE scores for all evaluation
+roles. It never trains on ttbar, retunes the AE threshold, changes the
+background sample or uses checking rows to select cuts.
+
+The topology arm keeps the same model dimensions and replaces the PF
+continuous inputs with log pT shares within a leading-PF ΔR < 0.4 cone (or its
+complement), relative η and wrapped φ about the leading PF, tanh(dxy), dxy
+significance, and ΔR to the leading PF. The discrete features and mask are
+unchanged. This is a geometric cone, not a jet constituent assignment. The
+encoder does not get absolute pT, absolute angular coordinates, HT or MET.
+It can still infer hardness through occupancy, particle content or topology;
+weighted training-QCD linear probes and checking correlations test that.
+
+```bash
+cd /home/mb7126/nurd_hlt
+git fetch origin
+git switch split_inputs
+git pull --ff-only origin split_inputs
+export BASE=/scratch/gpfs/IOJALVO/mb7126/nurd_hlt
+TAG="split_inputs_$(date +%Y%m%d_%H%M%S)"
+bash slurm/launch_split_inputs.sh "$TAG" latest
+```
+
+Replace `latest` with the full directory of the intended source if there is
+more than one. GPU jobs request one GPU without specifying a GPU partition
+or model. The submission snapshots the code. No AE retraining or duplicate
+dataset files are needed. `SPLIT_TRAIN_TIME` overrides the default 24h training limit.
+
+Look in `$BASE/outputs/split_inputs/$TAG/comparison/` for the CSV, JSON and
+matched-acceptance plot, and in `evaluation/{standard,topology}/{full,ae_top10}/plots/`
+for the usual KDE, ABCD and confusion plots. `logs/` and `scores/` hold the
+individual job logs and score caches. Each encoder fits its own physics-weighted
+training-QCD MD reference. The ABCD intersection is separately tuned in
+background calibration at the same target (source 1% by default, plus half
+and double). The denominator is the original uncut weighted background, even
+in the AE tail. Compare the **achieved checking acceptance** as well as closure
+ratio (ideal 1), region ESS and ttbar efficiency. AE-only, MD-only and HT-only
+cuts are 1D efficiency comparisons, not ABCD estimates. Invalid points are
+flagged rather than optimized on the checking sample.
+
+Only after reviewing the pilot, optionally add a third matched training:
+
+```bash
+bash slurm/launch_split_inputs.sh --add-tail "$TAG"
+```
+
+This reruns only the topology arm with a second critic at λ=1, scheduled
+alongside the original global critic. It draws physical QCD from the fixed
+tail of the **training** split, with unit loss weights after weighted sampling.
+The axes remain AE versus a single QCD MD. Results go to
+`evaluation/topology_double/` and `comparison_with_tail/`. `SPLIT_TAIL_TIME`
+overrides the 48h walltime request. This tests the addition of a tail critic,
+not equal-total-regularization specialization, and reuses already inspected MC.
+
 ## Repository map
 
 - `train_ae.py`, `train_hlt.py`: main training entry points; standalone fixed-budget

@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 EPS = 1e-4
+PF_INPUT_MODES = ("standard", "topology_v1")
 
 # ── PF preprocessor ───────────────────────────────────────────────────────────
 
@@ -71,6 +72,55 @@ class PFPreProcessor(nn.Module):
         else:
             x_proc = torch.zeros(*x.shape[:-1], self.num_features, device=x.device)
         return x_proc
+
+
+class TopologyPFPreProcessor(PFPreProcessor):
+    """Use relative PF geometry and pT shares; no reconstructed objects or MET.
+
+    The leading-PF cone is a geometric proxy, not a reconstructed jet or a
+    truth constituent assignment. Rank, occupancy and displacement can still
+    carry event hardness.
+    """
+
+    def __init__(self):
+        super().__init__()
+        # Fail loudly if a legacy loader tries to interpret this as standard PF.
+        self.register_buffer("topology_v1", torch.tensor(True))
+
+    def features(self, x):
+        pt, eta, phi, dxy, dxysig, is_pf, pid = x.unbind(-1)
+        valid = pt > 0
+        pt = torch.where(valid, pt, 0.)
+        lead = pt.argmax(dim=1, keepdim=True)
+        deta = eta - eta.gather(1, lead)
+        dphi = torch.remainder(phi - phi.gather(1, lead) + math.pi, 2 * math.pi) - math.pi
+        dr2 = deta.square() + dphi.square()
+        core = dr2 < .4**2
+        core_pt = torch.where(core, pt, 0.).sum(dim=1, keepdim=True)
+        outer_pt = torch.where(core, 0., pt).sum(dim=1, keepdim=True)
+        region_pt = torch.where(core, core_pt, outer_pt)
+        # A tiny floor only guards padding/zeros, unlike an additive scale.
+        tiny = torch.finfo(pt.dtype).tiny
+        log_share = (pt / region_pt.clamp_min(tiny)).clamp_min(tiny).log()
+        charge = ((pid == 11) | (pid == 13) | (pid == 211)).float()
+        charge -= ((pid == -11) | (pid == -13) | (pid == -211)).float()
+        cont = torch.stack((log_share, deta, dphi, dxy.tanh(), dxysig, dr2.sqrt()), dim=-1)
+        disc = torch.cat((charge.unsqueeze(-1), is_pf.unsqueeze(-1), self.pdgId_to_onehot(pid)), dim=-1)
+        return torch.cat((cont, disc), dim=-1).masked_fill(~valid.unsqueeze(-1), 0.)
+
+    def forward(self, x):
+        out = self.features(x)
+        valid = x[..., 0] > 0
+        cont = out[..., :self.num_features_cont][valid]
+        if cont.shape[0] == 0:
+            return out
+        if self.training and cont.shape[0] == 1:
+            bn = self.batch_norm
+            cont = F.batch_norm(cont, bn.running_mean, bn.running_var, bn.weight, bn.bias, eps=bn.eps)
+        else:
+            cont = self.batch_norm(cont)
+        out[..., :self.num_features_cont][valid] = cont
+        return out
 
 
 # ── Linformer / Transformer blocks ────────────────────────────────────────────
@@ -150,9 +200,12 @@ class HLTContrastiveModel(nn.Module):
         linear_dim:  int  = 16,
         num_tokens:  int  = 100,   # max PF candidates in data
         dropout:     float = 0.1,
+        pf_input_mode: str = "standard",
     ):
         super().__init__()
-        self.preproc   = PFPreProcessor()
+        if pf_input_mode not in PF_INPUT_MODES:
+            raise ValueError(f"Unknown PF input mode {pf_input_mode!r}")
+        self.preproc   = TopologyPFPreProcessor() if pf_input_mode == "topology_v1" else PFPreProcessor()
         n_feat         = self.preproc.num_features
 
         self.input_proj = nn.Linear(n_feat, embed_size)

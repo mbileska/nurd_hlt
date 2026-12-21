@@ -20,6 +20,7 @@ import math
 import os
 import random
 from collections import defaultdict
+from contextlib import contextmanager
 from typing import Dict, Iterable, Tuple
 
 import numpy as np
@@ -27,11 +28,11 @@ import torch
 import torch.backends.cudnn as cudnn
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
 
 from dataset.hlt_smcocktail_dataset import build_hlt_datasets
 from models.hlt_autoencoder import HLTAutoencoder
-from models.hlt_con import HLTContrastiveModel, HLTCritic
+from models.hlt_con import HLTContrastiveModel, HLTCritic, PF_INPUT_MODES
 from utils.hlt_density_ratio import (
     critic_context_only_accuracy,
     density_ratio_critic_loss,
@@ -241,6 +242,10 @@ def build_parser() -> argparse.ArgumentParser:
               "under the effective event measure."))
     parser.add_argument("--lambda_info", "--_lambda", dest="lambda_info",
                         type=float, default=1.0)
+    parser.add_argument("--tail_ae_threshold", type=float, default=None,
+                        help="Frozen AE-loss threshold for the optional training-only QCD critic.")
+    parser.add_argument("--tail_lambda_info", type=float, default=0.0,
+                        help="Additional QCD-tail information coefficient, with the global warm-up/ramp schedule.")
     parser.add_argument(
         "--warm_start_ckpt", default="",
         help=("Optional classifier checkpoint used to initialize only the HLT "
@@ -281,6 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dim_ff", type=int, default=512)
     parser.add_argument("--linear_dim", type=int, default=16)
     parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--pf_input_mode", choices=PF_INPUT_MODES, default="standard")
 
     parser.add_argument("--exp_name", default="hlt_nurd_engineer_continuous")
     parser.add_argument("--project_name", default="hlt")
@@ -470,6 +476,8 @@ def load_warm_start_model(
         raise ValueError("Warm-start generator weights do not match this run.")
 
     source_config = checkpoint["config"]
+    if source_config.get("pf_input_mode", "standard") != getattr(args, "pf_input_mode", "standard"):
+        raise ValueError("Warm-start PF input mode does not match this run.")
     for key in (
         "embed_size", "latent_dim", "proj_dim", "num_heads", "num_layers",
         "dim_ff", "linear_dim", "dropout", "contrast_weight", "contrast_temp",
@@ -534,6 +542,69 @@ def critic_update(
     return loss.detach(), accuracy.detach(), context_accuracy.detach()
 
 
+@contextmanager
+def inference_representation(model):
+    """Use deployment-mode embeddings without disabling encoder gradients."""
+    modes = [(module, module.training) for module in model.modules()]
+    model.eval()
+    try:
+        yield
+    finally:
+        for module, training in modes:
+            module.training = training
+
+
+class TailQCDCritic:
+    """Extra critic for physical QCD conditional on the frozen AE tail."""
+
+    def __init__(self, dataset, qcd_label, num_classes, args, device):
+        indices = torch.where((dataset.labels == qcd_label) & (dataset.ae_reco >= args.tail_ae_threshold)
+                              & (dataset.physics_weights > 0))[0]
+        weights = dataset.physics_weights[indices].double()
+        if len(indices) < 2 or not torch.isfinite(weights).all():
+            raise ValueError("Tail critic requires finite positive training QCD above the frozen cut")
+        self.stats = {"events": len(indices), "effective_events": float(weights.sum().square() / weights.square().sum())}
+        self.device = device
+        self.rng = torch.Generator(device=device).manual_seed(args.manualSeed + 419)
+        sampler_rng = torch.Generator().manual_seed(args.manualSeed + 727)
+        sampler = WeightedRandomSampler(weights, args.batch_size * 64, generator=sampler_rng, replacement=True)
+        self.loader = DataLoader(Subset(dataset, indices.tolist()), batch_size=args.batch_size,
+                                 sampler=sampler, pin_memory=device.type == "cuda", generator=sampler_rng)
+        self.iterator = iter(self.loader)
+        # Don't perturb the supervised/global-critic RNG from the matched arm.
+        with torch.random.fork_rng(devices=[]):
+            self.critic = HLTCritic(args.latent_dim, num_classes).to(device)
+        self.optimizer = torch.optim.Adam(self.critic.parameters(), lr=args.critic_lr,
+                                          weight_decay=args.critic_weight_decay)
+
+    def draw(self):
+        batch = next(self.iterator, None)
+        if batch is None:
+            self.iterator = iter(self.loader)
+            batch = next(self.iterator)
+        inputs, labels, nuisance, _, _, _ = _move_batch(batch, self.device)
+        return inputs, labels, nuisance
+
+    def update(self, model):
+        inputs, labels, nuisance = self.draw()
+        with inference_representation(model), torch.no_grad():
+            latent, _ = model(inputs)
+        donors = torch.randperm(len(labels), device=self.device, generator=self.rng)
+        loss, accuracy, _ = density_ratio_critic_loss(
+            self.critic, latent, labels, nuisance, torch.ones_like(nuisance), permutation=donors,
+            shuffle_mode="weighted_within_class")
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        self.optimizer.step()
+        return loss.detach(), accuracy.detach()
+
+    def information(self, model):
+        inputs, labels, nuisance = self.draw()
+        with inference_representation(model), frozen_parameters(self.critic):
+            latent, _ = model(inputs)
+            return engineer_information_penalty(self.critic, latent, labels, nuisance).mean()
+
+
 def train_epoch(
     model,
     critic,
@@ -545,9 +616,12 @@ def train_epoch(
     contrastive_loss,
     nurd_active: bool,
     information_weight: float,
+    tail=None,
 ) -> Dict[str, object]:
     metrics = EpochMetrics(model.classifier.out_features)
     critic_iterator = iter(train_loader) if nurd_active else None
+    tail_coefficient = args.tail_lambda_info * information_weight / args.lambda_info if tail is not None else 0.
+    tail_totals = torch.zeros(3, device=device) if tail is not None else None
 
     for batch in train_loader:
         if nurd_active:
@@ -562,6 +636,9 @@ def train_epoch(
                     args.critic_shuffle_mode)
                 metrics.update_critic(
                     critic_loss, critic_accuracy, context_accuracy)
+            if tail is not None:
+                loss, accuracy = tail.update(model)
+                tail_totals[:2] += torch.stack((loss, accuracy))
 
         inputs, labels, nuisance, _ae_reco, weights, _physics = _move_batch(
             batch, device)
@@ -595,6 +672,11 @@ def train_epoch(
 
         model_optimizer.zero_grad(set_to_none=True)
         total_loss.backward()
+        if tail_coefficient > 0.:
+            info_tail = tail.information(model)
+            (tail_coefficient * info_tail).backward()
+            tail_totals[2] += info_tail.detach()
+            total_loss = total_loss.detach() + tail_coefficient * info_tail.detach()
         model_optimizer.step()
         metrics.update_main(
             logits.detach(), labels, weights, ce.detach(), total_loss,
@@ -603,6 +685,10 @@ def train_epoch(
     summary = metrics.summary()
     summary["nurd_active"] = bool(nurd_active)
     summary["effective_lambda_info"] = float(information_weight)
+    if tail is not None:
+        summary.update(zip(("tail_critic_loss", "tail_critic_accuracy", "tail_information_penalty"),
+                           (tail_totals / len(train_loader)).tolist()))
+        summary["effective_tail_lambda_info"] = tail_coefficient
     return summary
 
 
@@ -677,6 +763,11 @@ def format_metrics(split: str, epoch: int, metrics: Dict[str, object]) -> str:
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if (not math.isfinite(args.tail_lambda_info) or args.tail_lambda_info < 0
+            or ((args.tail_ae_threshold is not None) != (args.tail_lambda_info > 0))
+            or (args.tail_ae_threshold is not None and (not math.isfinite(args.tail_ae_threshold)
+                or not args.nurd_enabled or args.lambda_info <= 0))):
+        raise ValueError("Tail NURD requires a finite AE threshold and positive global and tail lambdas")
     if args.critic_steps < 1:
         raise ValueError("critic_steps must be at least one.")
     if args.lambda_info < 0.0 or args.contrast_weight < 0.0 or args.ce_weight < 0.0:
@@ -801,6 +892,7 @@ def main(argv=None):
         linear_dim=args.linear_dim,
         num_tokens=train_dataset.num_tokens,
         dropout=args.dropout,
+        pf_input_mode=args.pf_input_mode,
     ).to(device)
     if pure_supcon:
         for parameter in model.classifier.parameters():
@@ -838,6 +930,11 @@ def main(argv=None):
                 completed, lr_schedule_epochs),
         )
     contrastive_loss = SupConLoss(args.contrast_temp)
+    tail = (TailQCDCritic(train_dataset, preprocessing["qcd_label"], num_classes, args, device)
+            if args.tail_lambda_info else None)
+    logger.info("PF input mode: %s", args.pf_input_mode)
+    if tail is not None:
+        logger.info("Tail critic: threshold=%.9g lambda=%g train=%s", args.tail_ae_threshold, args.tail_lambda_info, tail.stats)
 
     logger.info(
         "Continuous density-ratio training: events=%d/%d classes=%d "
@@ -891,7 +988,7 @@ def main(argv=None):
             model, critic, train_loader,
             model_optimizer, critic_optimizer,
             device, args, contrastive_loss, nurd_active,
-            information_weight)
+            information_weight, tail=tail)
         val_metrics = validate(
             model, critic, val_loader, device, args.critic_shuffle_mode,
             nurd_active, contrastive_loss=contrastive_loss if pure_supcon else None,
@@ -900,6 +997,10 @@ def main(argv=None):
             model_scheduler.step()
         logger.info(format_metrics("train", epoch, train_metrics))
         logger.info(format_metrics("validation", epoch, val_metrics))
+        if tail is not None:
+            logger.info("Tail NURD epoch=%d lambda=%.4f critic_acc=%.4f info=%.5f", epoch,
+                        train_metrics["effective_tail_lambda_info"], train_metrics["tail_critic_accuracy"],
+                        train_metrics["tail_information_penalty"])
         logger.info(
             "NURD state epoch=%d active=%s effective_lambda_info=%.6f",
             epoch, nurd_active, information_weight)
@@ -944,6 +1045,8 @@ def main(argv=None):
             "validation_metrics": val_metrics,
             "warm_start": warm_start,
         }
+        if tail is not None:
+            current_payload.update(state_dict_tail_critic=tail.critic.state_dict(), tail_training=tail.stats)
         last_payload = current_payload
         if args.checkpoint_every and epoch % args.checkpoint_every == 0:
             snapshot = dict(current_payload)

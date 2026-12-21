@@ -9,6 +9,8 @@ def group(name):
     n = name.lower()
     if n.startswith("ttbar-test/"):
         return "01-ttbar-rediscovery", "train3M no-ttbar / signal injection"
+    if n.startswith("split_inputs/"):
+        return "07-split-inputs", "Matched standard PF / relative topology inputs, frozen no-ttbar AE"
     if n.startswith(("double_nurd", "mequinna_double")):
         return "02-double-critic", "Matched single/global + tail critic experiment"
     if any(x in n for x in ("retentions", "top10", "ae_tail", "tail_", "tailplot", "tailprep", "tail_cutstudy", "tailcheck")):
@@ -28,9 +30,11 @@ def make_index(root):
     if browser.is_symlink():
         raise ValueError(f"Refusing symlink index directory: {browser}")
     browser.mkdir(exist_ok=True)
-    runs = [p for p in root.iterdir() if p.name not in {"_browse", "ttbar-test"} and p.is_dir()]
-    if (root / "ttbar-test").is_dir():
-        runs.extend(p for p in (root / "ttbar-test").iterdir() if p.is_dir())
+    nested = ("ttbar-test", "split_inputs")
+    runs = [p for p in root.iterdir() if p.name not in {"_browse", *nested} and p.is_dir()]
+    for campaign in nested:
+        if (root / campaign).is_dir():
+            runs.extend(p for p in (root / campaign).iterdir() if p.is_dir())
     rows = []
     for run in sorted(runs):
         name = run.relative_to(root).as_posix()

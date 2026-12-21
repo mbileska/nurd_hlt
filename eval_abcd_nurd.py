@@ -213,6 +213,7 @@ def load_nurd_model(ckpt_path, device):
         linear_dim=cfg["linear_dim"],
         num_tokens=num_tokens,
         dropout=cfg.get("dropout", 0.1),
+        pf_input_mode=cfg.get("pf_input_mode", "standard"),
     ).to(device)
     model.load_state_dict(sd)
     model.eval()

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from scripts import evaluate_ttbar_holdout as evaluation
+from scripts import evaluate_ttbar_holdout as evaluation, run_split_inputs as split
 from scripts.index_outputs import make_index
 from scripts.prepare_ttbar_holdout import ROLES, aligned_weights, disjoint_ids, prepare
 from utils.hlt_data import MANIFEST_FORMAT, load_hlt_sample
@@ -89,6 +89,7 @@ def test_mixture_calibration_uses_full_population_denominator():
 
 
 def test_fresh_training_score_and_report_smoke(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     source = production_fixture(tmp_path / "converted_v1")
     inputs = tmp_path / "inputs"
     prepare(source, inputs, calibration_fraction=.28)
@@ -98,7 +99,7 @@ def test_fresh_training_score_and_report_smoke(tmp_path, monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     monkeypatch.setenv("MKL_NUM_THREADS", "1")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    ae_out = tmp_path / "AE"
+    ae_out = tmp_path / "checkpoints/ae"
     ae = ae_out / "checkpoint_ae.pth"
     model = tmp_path / "checkpoints/hlt/hlt/nurd/checkpoint_main.pth.tar"
     for module, cmd in (("train_ae.py", ["--output_dir", str(ae_out), "--enc_nodes", "12", "--dec_nodes", "12"]),
@@ -134,6 +135,32 @@ def test_fresh_training_score_and_report_smoke(tmp_path, monkeypatch):
     assert (report / "injections.csv").is_file()
     assert (report / "injection_recovery.png").is_file()
     assert (report / "full/plots/hist2d_ttbar.png").is_file()
+
+    run = tmp_path / "split_inputs"
+    run.mkdir()
+    split.prepare(run, tmp_path)
+    for arm in split.ARMS:
+        split.train(run, arm, "split-test")
+        new = torch.load(split.model_path(run, arm), map_location="cpu", weights_only=False)
+        assert new["config"]["pf_input_mode"] == split.ARMS[arm][0]
+        if arm == "topology_double":
+            assert new["tail_training"]["events"] > 1
+            assert new["train_metrics"]["effective_tail_lambda_info"] == pytest.approx(1.)
+            assert new["train_metrics"]["tail_critic_loss"] > 0
+            assert "state_dict_tail_critic" in new
+        split.score(run, arm, argparse.Namespace(device="cpu", batch_size=64, commit="split-test"))
+        arm_report = argparse.Namespace(scores=run / "scores" / arm, output=run / "evaluation" / arm,
+                                        injections=(0, 1, 1000), kde_grid=10)
+        evaluation.report(arm_report)
+        old_scores = evaluation.load_npz(scores / "background_check.npz")
+        new_scores = evaluation.load_npz(arm_report.scores / "background_check.npz")
+        np.testing.assert_array_equal(old_scores["ae"], new_scores["ae"])
+    split.compare(run, tuple(split.ARMS), run / "comparison")
+    result = json.loads((run / "comparison/comparison.json").read_text())
+    assert set(result["probes_and_classification"]) == set(split.ARMS)
+    assert result["frozen_AE_threshold"] == d["AE_thresholds"]["ae_top10"]
+    assert any(point["method"] == "ae_only" for point in result["rows"])
+    assert (run / "comparison/matched_acceptance_comparison.png").is_file()
 
 
 def test_output_index_preserves_existing_paths_and_is_repeatable(tmp_path):
