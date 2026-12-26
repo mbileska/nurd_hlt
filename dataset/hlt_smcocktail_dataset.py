@@ -112,6 +112,7 @@ def build_hlt_datasets(
     balance_binning: str = "log_fixed",
     balance_clip_quantile: float = 0.995,
     ae_batch_size: int = 4096,
+    pf_input_mode: str = "standard",
 ):
     """Build leakage-free train/validation datasets.
 
@@ -120,6 +121,8 @@ def build_hlt_datasets(
     checkpoint for exact evaluation reuse.
     """
     raw = load_hlt_sample(pt_path)
+    if (raw.get("manifest_metadata", {}).get("input_view") == "calo_track_v1") != (pf_input_mode == "tracks_v1"):
+        raise ValueError("ScoutingTrack manifests require tracks_v1, never PF preprocessing")
     for key in ("pf", "obj", "label"):
         if key not in raw:
             raise KeyError(f"Training file is missing required key {key!r}.")

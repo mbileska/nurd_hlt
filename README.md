@@ -1842,6 +1842,62 @@ without a GPU class or partition. `evaluation/` contains full and top-tail
 ABCD/KDE plots and `matched_acceptance.csv`/`.png` with the one- and two-axis
 results. Acceptance always refers to the original full background denominator.
 
+### Detector split on Della: L1 calorimeter AE vs scouting-track NURD
+
+This is a new **L1 + HLT** experiment, not the neutral/charged PF split.
+Start from the ordered *raw ROOT* list and aligned all-event weights from the
+successful Della conversion. No Falcon transfer or existing AE is needed.
+
+* AE: only `L1CICADAInput_et` in fixed (eta, phi) order. Require all 14 × 18
+  regions present exactly once, including zero energies. The dense AE uses
+  all 252 log1p energy codes, stored as 63 × 4 for compatibility (not jets).
+  The score is reconstruction MSE, **not** the CICADA trigger score.
+* Encoder: only `ScoutingTrack_{pt,eta,phi,dxy,dz,nValidPixelHits,nValidStripHits}`.
+  Sort by descending track pT, retain up to 256 by default, clip pathological
+  fitted pT at 2000 GeV before log1p, encode periodic phi via sin/cos, and mask
+  padding. Empty views stay in the sample. No PF IDs, jets, MET, trigger
+  decisions, or cross-view normalization. The critic uses the AE loss during
+  training; the encoder does not receive it as a feature.
+* Same no-ttbar roles, shared inner indices, weights, and single-NURD options
+  as the specified original reference. Only background calibration sets the
+  new AE tail and operating points. Detector separation does not imply
+  statistical independence. This reuses the checking MC; treat it as exploratory.
+
+On Della after updating `split_inputs`, set the paths to the original job's files:
+
+```bash
+export BASE=/scratch/gpfs/IOJALVO/mb7126/nurd_hlt
+export ROOT_LIST="$BASE/data/train3M_v1/charged_neutral_job.kPn9iU/della_roots.txt"
+export PHYSICS_WEIGHTS="$(dirname "$ROOT_LIST")/background_physics_weights.npz"
+REF="$BASE/outputs/ttbar-test/train3m_single_nurd_lambda1_20261205_064748"
+TAG="calo_track_$(date +%Y%m%d_%H%M%S)"
+RUN="$BASE/outputs/split_inputs/$TAG"
+bash slurm/launch_charged_neutral.sh calo-convert "$TAG" "$REF"
+```
+
+The CPU conversion needs uproot and awkward in the batch environment
+(`CN_ENV`, default disco). It writes a new `$BASE/data/train3M_v1/calo_track_$TAG`
+(about 20 GiB at 256 tracks; check project quota first). The dependent CPU
+audit checks event IDs, category populations, physics weights and splits
+against the original reference. Inspect `$RUN/logs` and `$RUN/view_audit.json`
+for weighted QCD empty views, truncation, clipped pT and ESS. If a new cap is
+needed, set `TRACK_CAP` and use a fresh tag. To audit an already completed
+conversion, export `CALO_CONVERTED` and use `calo-audit` with a new tag.
+
+```bash
+cat "$RUN/view_audit.json"
+# Only after checking the passing audit:
+bash slurm/launch_charged_neutral.sh train "$TAG"
+```
+
+This submits the fresh AE, track encoder, scoring and report with success
+dependencies. Check `evaluation/matched_acceptance.csv`, `evaluation/full/`
+and `evaluation/ae_top10/` under the run. Each evaluation summary includes
+weighted checking-QCD correlations for the two scores, track multiplicity
+and calorimeter sum. Compare raw ABCD closure and ttbar efficiency with the
+previous models at matched background acceptance; low correlation alone is
+not a closure test.
+
 ## Repository map
 
 - `train_ae.py`, `train_hlt.py`: main training entry points; standalone fixed-budget

@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 EPS = 1e-4
-PF_INPUT_MODES = ("standard", "topology_v1")
+PF_INPUT_MODES = ("standard", "topology_v1", "tracks_v1")
 
 # ── PF preprocessor ───────────────────────────────────────────────────────────
 
@@ -123,6 +123,21 @@ class TopologyPFPreProcessor(PFPreProcessor):
         return out
 
 
+class TrackPreProcessor(nn.Module):
+    """Fixed track-only transforms. Zero pT denotes padding, never a PF ID."""
+    num_features = 8
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("tracks_v1", torch.tensor(True))
+
+    def forward(self, x):
+        pt, eta, phi, dxy, dz, pixels, strips = x.unbind(-1)
+        features = torch.stack((pt.log1p(), eta, phi.sin(), phi.cos(), (10 * dxy).asinh(),
+                                dz.asinh(), pixels.log1p(), strips.log1p()), dim=-1)
+        return features.masked_fill((pt <= 0).unsqueeze(-1), 0.)
+
+
 # ── Linformer / Transformer blocks ────────────────────────────────────────────
 
 class _LinearAttn(nn.Module):
@@ -205,7 +220,8 @@ class HLTContrastiveModel(nn.Module):
         super().__init__()
         if pf_input_mode not in PF_INPUT_MODES:
             raise ValueError(f"Unknown PF input mode {pf_input_mode!r}")
-        self.preproc   = TopologyPFPreProcessor() if pf_input_mode == "topology_v1" else PFPreProcessor()
+        self.preproc = {"standard": PFPreProcessor, "topology_v1": TopologyPFPreProcessor,
+                        "tracks_v1": TrackPreProcessor}[pf_input_mode]()
         n_feat         = self.preproc.num_features
 
         self.input_proj = nn.Linear(n_feat, embed_size)

@@ -40,9 +40,9 @@ def read_role(inputs, prep, name):
     role = inputs / name
     sample = load_hlt_sample(role / "sample.json")
     w, metadata = aligned_weights(role / "weights.npz", sample)
-    if prep.get("charged_neutral_input_view") and (
-            sample["manifest_metadata"].get("input_view") != prep["charged_neutral_input_view"]["protocol"]):
-        raise ValueError(f"Role {name} is not the frozen charged/neutral input view")
+    view = prep.get("charged_neutral_input_view") or prep.get("calo_track_input_view")
+    if view and sample["manifest_metadata"].get("input_view") != view["protocol"]:
+        raise ValueError(f"Role {name} is not the frozen input view")
     expected = prep["roles"][name]
     labels = set(sample["label"].unique().tolist())
     correct_labels = {TTBAR} if name == "ttbar_signal" else {0, 1, 3}
@@ -94,6 +94,8 @@ def load_models(args, train, meta):
     expected_map = {label: i for i, label in enumerate(k for k in DECAY8_NAMES if k != TTBAR)}
     label_map = {int(key): int(value) for key, value in pre["label_map"].items()}
     config = payload["config"]
+    if (train.get("manifest_metadata", {}).get("input_view") == "calo_track_v1") != (config.get("pf_input_mode") == "tracks_v1"):
+        raise ValueError("ScoutingTrack manifest and model input mode disagree")
     if (pre["target_scheme"] != "decay8" or label_map != expected_map or pre["qcd_label"] != 1
             or config.get("warm_start_ckpt") or config.get("exclude_labels")
             or not payload["nurd_active"] or payload["effective_lambda_info"] <= 0
@@ -138,7 +140,9 @@ def score_role(sample, w, model, ae, payload, reference, args, signal=False, cac
     data = {"ae": ae_scores, "md": md, "weight": w, "latent": z,
             "event_id": sample["event_id"].numpy(), "parent": sample["label"].numpy(),
             "category": sample["background_category"].numpy()}
-    if getattr(args, "charged_neutral", False):
+    if getattr(args, "calo_track", False):
+        data.update({k: sample[k].numpy() for k in ("track_count", "calo_nonzero", "calo_et_sum", "track_clipped")})
+    elif getattr(args, "charged_neutral", False):
         data.update({k: sample[k].numpy() for k in ("neutral_count", "charged_count", "neutral_pt_sum")})
     else:
         data.update(jet_pt=sample["obj"][:, 0, 0].numpy().copy(), ht10=ht10(sample))
@@ -190,7 +194,11 @@ def additional_working_points(calibration, ae_cuts, acceptance, minimums, one_ax
 def score(args):
     prep = json.loads((args.inputs / "preparation.json").read_text())
     charged_neutral = getattr(args, "charged_neutral", False)
-    if prep["protocol"] != PROTOCOL or charged_neutral != bool(prep.get("charged_neutral_input_view")):
+    calo_track = getattr(args, "calo_track", False)
+    object_split = charged_neutral or calo_track
+    if (prep["protocol"] != PROTOCOL or charged_neutral != bool(prep.get("charged_neutral_input_view"))
+            or calo_track != bool(prep.get("calo_track_input_view")) or (calo_track and charged_neutral)
+            or (object_split and getattr(args, "frozen_ae_threshold", None) is not None)):
         raise ValueError("Wrong preparation protocol")
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -238,18 +246,19 @@ def score(args):
               "signal_and_checking_used_for_cut_selection": False, "selected_epoch": payload["epoch"],
               "class_names": pre["target_class_names"], "ae_sha256": file_sha256(args.ae),
               "model_sha256": file_sha256(args.model), "code_commit": args.code_commit}
-    if probes is not None or charged_neutral:
-        axes = ("ae", "md") if charged_neutral else ("ae", "md", "ht10")
+    if probes is not None or object_split:
+        axes = ("ae", "md") if object_split else ("ae", "md", "ht10")
         frozen.update(additional_working_points(calibration, ae_cuts, args.acceptance, args.minimums, axes),
                       pf_input_mode=payload["config"].get("pf_input_mode", "standard"),
                       tail_lambda_info=payload["config"].get("tail_lambda_info", 0.),
                       selected_validation_metrics=payload["validation_metrics"])
     if probes is not None:
         frozen.update(AE_threshold_source="reused_ttbar_holdout", QCD_training_probes=probes)
-    if charged_neutral:
+    if object_split:
         cut = ae_cuts["ae_top10"]
+        key = "calo_track_input_view" if calo_track else "charged_neutral_input_view"
+        frozen[key] = prep[key]
         frozen.update(AE_threshold_source="physics_weighted_background_calibration_90th_percentile",
-                      charged_neutral_input_view=prep["charged_neutral_input_view"],
                       AE_tail_calibration_weighted_retention=float(calibration["weight"][calibration["ae"] >= cut].sum() / total),
                       AE_tail_calibration_weighted_tie_fraction=float(calibration["weight"][calibration["ae"] == cut].sum() / total))
     write_json(args.output / "frozen_plan.json", finite_report(frozen))
@@ -405,7 +414,13 @@ def report(args):
         confusion_plots(metrics, names, folder / "plots")
         result = {"background_closure": closure, "classification": metrics, "status": "no_valid_calibration_point",
                   "signal_selected_fraction_of_full_outer_test": float(sig["weight"].sum() / signal["weight"].sum())}
-        if frozen.get("charged_neutral_input_view"):
+        if frozen.get("calo_track_input_view"):
+            q = bg["parent"] == 1
+            result["QCD_checking_weighted_log1p_correlations"] = {
+                f"{x}_vs_{y}": weighted_log_correlation(bg[x][q], bg[y][q], bg["weight"][q])
+                for x, y in (("ae", "md"), ("calo_et_sum", "track_count"), ("ae", "track_count"),
+                             ("md", "calo_et_sum"), ("ae", "calo_et_sum"), ("md", "track_count"))}
+        if frozen.get("charged_neutral_input_view") or frozen.get("calo_track_input_view"):
             result["background_selected_fraction_of_full_outer_test"] = float(bg["weight"].sum() / check["weight"].sum())
         if "QCD_training_probes" in frozen:
             q = bg["parent"] == 1
@@ -443,7 +458,7 @@ def report(args):
                           **row} for row in result["injections"])
         write_json(folder / "evaluation_summary.json", finite_report(result))
         results[selection] = result
-    if not frozen.get("charged_neutral_input_view"):
+    if not (frozen.get("charged_neutral_input_view") or frozen.get("calo_track_input_view")):
         plot_kinematics(cal, check, args.output)
     if table:
         with (args.output / "injections.csv").open("w", newline="") as stream:

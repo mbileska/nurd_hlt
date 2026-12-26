@@ -26,6 +26,14 @@ import numpy as np
 MANIFEST_FORMAT = "nurd_hlt_numpy_v1"
 PF_SIZE = 400
 CHARGED_NEUTRAL = "charged_neutral_v1"
+CALO_TRACK = "calo_track_v1"
+TRACK_FIELDS = ("pt", "eta", "phi", "dxy", "dz", "nValidPixelHits", "nValidStripHits")
+TRACK_PT_LIMIT = 2000.
+DETECTOR_BRANCHES = (
+    "run", "luminosityBlock", "event", "Background_sample", "Background_category",
+    "L1CICADAInput_et", "L1CICADAInput_gctEta", "L1CICADAInput_gctPhi", "L1CICADAInput_present",
+    *(f"ScoutingTrack_{name}" for name in TRACK_FIELDS),
+)
 CHARGED_IDS = (11, 13, 211)
 NEUTRAL_IDS = (22, 130)
 VIEW_BRANCHES = (
@@ -138,7 +146,7 @@ def _event_id_sha256(event_id: np.ndarray) -> str:
     return digest.hexdigest()
 
 
-def _open_split_arrays(directory: Path, n_events: int, pf_size=PF_SIZE, object_split=False):
+def _open_split_arrays(directory: Path, n_events: int, pf_size=PF_SIZE, object_split=False, detector=False):
     directory.mkdir(parents=True, exist_ok=False)
     definitions = {
         "pf": ((n_events, pf_size, 7), np.float32),
@@ -148,7 +156,12 @@ def _open_split_arrays(directory: Path, n_events: int, pf_size=PF_SIZE, object_s
         "background_sample": ((n_events,), np.int8),
         "background_category": ((n_events,), np.int16),
     }
-    if object_split:
+    if detector:
+        # Pack all 252 cells into four-column storage for the existing flat AE.
+        definitions["obj"] = ((n_events, 63, 4), np.float32)
+        definitions.update({key: ((n_events,), np.int32) for key in
+                            ("track_count", "track_clipped", "calo_nonzero", "calo_et_sum")})
+    elif object_split:
         definitions.update({key: ((n_events,), dtype) for key, dtype in (
             ("neutral_count", np.int32), ("charged_count", np.int32), ("excluded_count", np.int32),
             ("neutral_pt_sum", np.float32), ("charged_pt_sum", np.float32), ("excluded_pt_sum", np.float32))})
@@ -212,6 +225,43 @@ def _convert_pf(ak, arrays):
         total_scalar_pt, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     retained_scalar_pt = pf[:, :, 0].sum(axis=1, dtype=np.float64)
     return pf, counts, int(invalid.sum()), total_scalar_pt, retained_scalar_pt
+
+
+def calo_track_views(ak, arrays, cap):
+    """Keep all events. Fail on incomplete calorimeter data, not on empty activity."""
+    def dense(field):
+        x = arrays["L1CICADAInput_" + field]
+        if not ak.all(ak.num(x, axis=1) == 252):
+            raise ValueError("Expected exactly 252 CICADA cells per event")
+        values = ak.to_numpy(x, allow_missing=False)
+        if not np.isfinite(values).all() or not np.equal(values, np.floor(values)).all():
+            raise ValueError(f"Invalid CICADA {field}")
+        return values.astype(np.int64)
+
+    eta, phi, et = dense("gctEta") - 4, dense("gctPhi"), dense("et")
+    if (not (dense("present") == 1).all() or (eta < 0).any() or (eta >= 14).any()
+            or (phi < 0).any() or (phi >= 18).any() or (et < 0).any() or (et > 1023).any()):
+        raise ValueError("Missing or out-of-range CICADA input")
+    cells = eta * 18 + phi
+    if not (np.sort(cells, axis=1) == np.arange(252)).all():
+        raise ValueError("Duplicate or missing CICADA cell")
+    grid = np.empty(et.shape, dtype=np.float32)
+    np.put_along_axis(grid, cells, np.log1p(et), axis=1)
+
+    pt = arrays["ScoutingTrack_pt"]
+    for field in TRACK_FIELDS:
+        x = arrays["ScoutingTrack_" + field]
+        if not ak.all(ak.num(x) == ak.num(pt)) or not np.isfinite(ak.to_numpy(ak.flatten(x), allow_missing=False)).all():
+            raise ValueError(f"Invalid track field {field}")
+    if ak.any(pt <= 0) or any(ak.any(arrays["ScoutingTrack_" + k] < 0) for k in TRACK_FIELDS[-2:]):
+        raise ValueError("Invalid track momentum or hit count")
+    columns, counts = _padded_sorted(ak, arrays, "ScoutingTrack", TRACK_FIELDS, cap)
+    # Fixed guard against pathological fits, not a threshold learned on checking data.
+    clipped = ak.to_numpy(ak.sum(pt > TRACK_PT_LIMIT, axis=1)).astype(np.int32)
+    columns[0] = np.minimum(columns[0], TRACK_PT_LIMIT)
+    return {"pf": np.stack(columns, axis=-1), "obj": grid.reshape(-1, 63, 4),
+            "track_count": counts.astype(np.int32), "track_clipped": clipped,
+            "calo_nonzero": (et > 0).sum(1).astype(np.int32), "calo_et_sum": et.sum(1).astype(np.int32)}
 
 
 def charged_neutral_views(ak, arrays, charged_cap):
@@ -359,9 +409,14 @@ def main(argv=None):
     parser.add_argument("--max-files", type=int, default=-1)
     parser.add_argument("--expected-files", type=int, default=-1)
     parser.add_argument("--expected-events", type=int, default=-1)
-    parser.add_argument("--charged-neutral", action="store_true", help="Use uncapped raw PF to make disjoint views")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--charged-neutral", action="store_true", help="Use uncapped raw PF to make disjoint views")
+    mode.add_argument("--calo-track", action="store_true", help="Use L1 CICADA regions and scouting tracks only")
+    parser.add_argument("--track-cap", type=int, default=256)
     parser.add_argument("--charged-cap", type=int, default=128)
     args = parser.parse_args(argv)
+    if args.calo_track and args.track_cap < 3:
+        parser.error("--track-cap must be at least 3")
     if args.charged_neutral and args.charged_cap < 2:
         parser.error("--charged-cap must be at least 2")
 
@@ -426,9 +481,9 @@ def main(argv=None):
     categories = categories_full[:n_events]
     test_mask = stratified_test_mask(categories, args.test_fraction, args.seed)
     split_masks = {"train": ~test_mask, "test": test_mask}
-    pf_size = args.charged_cap if args.charged_neutral else PF_SIZE
+    pf_size = args.track_cap if args.calo_track else (args.charged_cap if args.charged_neutral else PF_SIZE)
     split_arrays = {
-        name: _open_split_arrays(output_dir / name, int(mask.sum()), pf_size, args.charged_neutral)
+        name: _open_split_arrays(output_dir / name, int(mask.sum()), pf_size, args.charged_neutral, args.calo_track)
         for name, mask in split_masks.items()
     }
     positions = {"train": 0, "test": 0}
@@ -447,6 +502,8 @@ def main(argv=None):
     offset = 0
     tree_paths = [f"{path}:Events" for path in inputs]
     expressions = list(VIEW_BRANCHES) if args.charged_neutral else ROOT_BRANCHES
+    if args.calo_track:
+        expressions = list(DETECTOR_BRANCHES)
     for arrays in uproot.iterate(
             tree_paths, expressions=expressions, step_size=args.step_size,
             library="ak", how=dict):
@@ -469,7 +526,14 @@ def main(argv=None):
         if not np.array_equal(root_categories, categories[offset:stop]):
             raise ValueError(f"Background_category mismatch in rows {offset}:{stop}.")
 
-        if args.charged_neutral:
+        if args.calo_track:
+            views = calo_track_views(ak, arrays, pf_size)
+            pf, obj = views["pf"], views["obj"]
+            pf_counts = views["track_count"]
+            pf_total_scalar_pt = ak.to_numpy(ak.sum(np.minimum(arrays["ScoutingTrack_pt"], TRACK_PT_LIMIT), axis=1))
+            pf_retained_scalar_pt = pf[..., 0].sum(1, dtype=np.float64)
+            invalid_pdg, object_counts = 0, {}
+        elif args.charged_neutral:
             views = charged_neutral_views(ak, arrays, pf_size)
             pf, obj = views["pf"], views["obj"]
             pf_counts = views["charged_count"]
@@ -555,6 +619,9 @@ def main(argv=None):
         if args.charged_neutral:
             split_metadata.update(input_view=CHARGED_NEUTRAL, pf_contract=f"{pf_size} charged-only PF slots after split",
                                   object_contract="23 eta x 4 phi cells of log1p(sum neutral PF pT); eta overflow included")
+        if args.calo_track:
+            split_metadata.update(input_view=CALO_TRACK, pf_contract=f"{pf_size} ScoutingTrack slots: {TRACK_FIELDS}",
+                                  object_contract="log1p(L1CICADAInput_et) [gctEta-4, gctPhi] 14x18 packed as 63x4")
         _write_manifest(output_dir / name, split_arrays[name], split_metadata)
         manifests[name] = f"{name}/sample.json"
         split_reports[name] = {
@@ -596,6 +663,11 @@ def main(argv=None):
         report["input_view"] = {"protocol": CHARGED_NEUTRAL, "charged_cap": pf_size,
                                 "abs_charged_pdg_ids": CHARGED_IDS, "abs_neutral_pdg_ids": NEUTRAL_IDS,
                                 "split_before_any_tensor_cap": True, "no_original_jets_or_met": True}
+    if args.calo_track:
+        report["input_view"] = {"protocol": CALO_TRACK, "track_cap": pf_size, "track_fields": TRACK_FIELDS,
+                                "track_pt_limit": TRACK_PT_LIMIT, "branches": DETECTOR_BRANCHES,
+                                "calo_shape": [14, 18], "calo_transform": "log1p_et_eta_major"}
+        report["truncation"] = {k.replace("pf_", "track_"): v for k, v in stats.items() if k.startswith("pf_")}
     (output_dir / "conversion_report.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8")
     (output_dir / ".conversion_incomplete").unlink()

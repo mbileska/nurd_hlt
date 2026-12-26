@@ -14,6 +14,37 @@ from models.hlt_con import HLTContrastiveModel, TopologyPFPreProcessor
 from utils.hlt_split_diagnostics import fit_probe, probe_report
 
 
+def test_della_calo_track_conversion_stops_after_audit(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "slurm").mkdir(parents=True)
+    for name in ("launch_charged_neutral.sh", "submit_charged_neutral.sbatch"):
+        shutil.copy(Path(__file__).resolve().parents[1] / "slurm" / name, repo / "slurm" / name)
+    for args in (("init", "-q"), ("add", "slurm"), ("-c", "commit.gpgsign=false", "-c", "user.name=test",
+                    "-c", "user.email=test@example.com", "commit", "-qm", "fixture")):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    for name in ("inputs/preparation.json", "scores/frozen_plan.json", "checkpoints/hlt/hlt/nurd/checkpoint_main.pth.tar"):
+        path = tmp_path / "ref" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    batch = tmp_path / "sbatch"
+    batch.write_text("""#!/bin/bash
+echo "$STAGE $VIEW_KIND $CN_CONVERTED $*" >> "$BASE/jobs"
+wc -l < "$BASE/jobs"
+""")
+    batch.chmod(0o755)
+    weights, roots = tmp_path / "weights.npz", tmp_path / "roots.txt"
+    weights.write_text("fixture")
+    roots.write_text("/della/first.root\n")
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", BASE=str(tmp_path),
+               PHYSICS_WEIGHTS=str(weights), ROOT_LIST=str(roots))
+    subprocess.run(["bash", "slurm/launch_charged_neutral.sh", "calo-convert", "ct", str(tmp_path / "ref")],
+                   env=env, cwd=repo, check=True)
+    jobs = (tmp_path / "jobs").read_text().splitlines()
+    assert [row.split()[:2] for row in jobs] == [["convert", "calo_track"], ["prepare", "calo_track"]]
+    assert "calo_track_ct" in jobs[0] and "--dependency=afterok:1" in jobs[1]
+    assert (tmp_path / "outputs/split_inputs/ct/della_roots.txt").read_bytes() == roots.read_bytes()
+
+
 def test_topology_invariant_to_scale_angle_origin_and_padding():
     x = torch.tensor([[[115., .5, 3.12, .02, 2., 1., 211.],
                        [40., .63, -3.13, -.02, -1., 1., -211.],

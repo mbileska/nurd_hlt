@@ -10,7 +10,8 @@ import pytest
 import torch
 
 from scripts import evaluate_ttbar_holdout as evaluation, run_charged_neutral as objects, run_split_inputs as split
-from scripts.convert_background_nanoaod import CHARGED_NEUTRAL
+from scripts.convert_background_nanoaod import (CHARGED_NEUTRAL, CALO_TRACK, TRACK_FIELDS,
+                                               TRACK_PT_LIMIT, DETECTOR_BRANCHES)
 from scripts.index_outputs import make_index
 from scripts.prepare_ttbar_holdout import ROLES, aligned_weights, disjoint_ids, prepare
 from utils.hlt_data import MANIFEST_FORMAT, load_hlt_sample
@@ -170,7 +171,8 @@ def test_fresh_training_score_and_report_smoke(tmp_path, monkeypatch):
     assert (run / "comparison/matched_acceptance_comparison.png").is_file()
 
 
-def test_charged_neutral_no_ttbar_shared_split_smoke(tmp_path, monkeypatch):
+@pytest.mark.parametrize("detector", [False, True])
+def test_charged_neutral_no_ttbar_shared_split_smoke(tmp_path, monkeypatch, detector):
     original, scores, real = fresh_reference_run(tmp_path, monkeypatch)
     source = tmp_path / "charged_neutral_converted"
     shutil.copytree(original, source)
@@ -179,13 +181,19 @@ def test_charged_neutral_no_ttbar_shared_split_smoke(tmp_path, monkeypatch):
     for partition in ("train", "test"):
         path = source / partition / "sample.json"
         manifest = json.loads(path.read_text())
-        manifest["metadata"] = {"input_view": CHARGED_NEUTRAL}
+        manifest["metadata"] = {"input_view": CALO_TRACK if detector else CHARGED_NEUTRAL}
         pf = np.load(path.parent / "pf.npy")
         obj = np.log1p(np.load(path.parent / "obj.npy"))
         n = len(pf)
         view = {"obj": obj, "neutral_pt_sum": np.expm1(obj).sum((1, 2)), "charged_pt_sum": pf[..., 0].sum(1),
                 "neutral_count": np.full(n, 4, dtype=np.int32), "charged_count": np.full(n, 6, dtype=np.int32),
                 "excluded_count": np.zeros(n, dtype=np.int32), "excluded_pt_sum": np.zeros(n, dtype=np.float32)}
+        if detector:
+            pf[..., 0] = np.sort(pf[..., 0], axis=1)[:, ::-1]
+            et = np.random.default_rng(11).integers(0, 30, (n, 63, 4))
+            view = {"pf": pf, "obj": np.log1p(et).astype(np.float32), "track_count": np.full(n, 6),
+                    "track_clipped": np.zeros(n, dtype=int), "calo_nonzero": (et > 0).sum((1, 2)),
+                    "calo_et_sum": et.sum((1, 2))}
         for key, value in view.items():
             np.save(path.parent / f"{key}.npy", value)
             manifest["arrays"][key] = {"path": f"{key}.npy", "shape": list(value.shape), "dtype": str(value.dtype)}
@@ -193,9 +201,14 @@ def test_charged_neutral_no_ttbar_shared_split_smoke(tmp_path, monkeypatch):
     (source / "conversion_report.json").write_text(json.dumps({"input_view": {
         "protocol": CHARGED_NEUTRAL, "charged_cap": 6, "no_original_jets_or_met": True, "split_before_any_tensor_cap": True,
         "abs_charged_pdg_ids": [11, 13, 211], "abs_neutral_pdg_ids": [22, 130]}}))
+    if detector:
+        (source / "conversion_report.json").write_text(json.dumps({"ok": True, "input_view": {
+            "protocol": CALO_TRACK, "track_cap": 6, "track_fields": TRACK_FIELDS,
+            "track_pt_limit": TRACK_PT_LIMIT, "branches": DETECTOR_BRANCHES,
+            "calo_shape": [14, 18], "calo_transform": "log1p_et_eta_major"}}))
     object_run = tmp_path / "objects"
     object_run.mkdir()
-    objects.prepare(object_run, source, tmp_path, 1.)
+    objects.prepare(object_run, source, tmp_path, 1., CALO_TRACK if detector else CHARGED_NEUTRAL)
     objects.train_ae(object_run, epochs=1, batch_size=64)
     objects.train(object_run, "object-split-test")
     def read_object_role(inputs, prep, role):
@@ -209,6 +222,11 @@ def test_charged_neutral_no_ttbar_shared_split_smoke(tmp_path, monkeypatch):
     evaluation_dir = object_run / "evaluation"
     assert not (evaluation_dir / "qcd_reco_kinematics.png").exists()
     neutral_summary = json.loads((evaluation_dir / "ttbar_holdout_summary.json").read_text())
+    if detector:
+        assert neutral_summary["pf_input_mode"] == "tracks_v1"
+        assert neutral_summary["calo_track_input_view"]["protocol"] == CALO_TRACK
+        assert "charged_neutral_input_view" not in neutral_summary
+        assert "ae_vs_md" in neutral_summary["results"]["full"]["QCD_checking_weighted_log1p_correlations"]
     assert neutral_summary["AE_threshold_source"] == "physics_weighted_background_calibration_90th_percentile"
     old_cut = json.loads((scores / "frozen_plan.json").read_text())["AE_thresholds"]["ae_top10"]
     assert neutral_summary["AE_thresholds"]["ae_top10"] != old_cut

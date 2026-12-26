@@ -857,6 +857,7 @@ def main(argv=None):
         balance_binning=args.balance_binning,
         balance_clip_quantile=args.balance_clip_quantile,
         ae_batch_size=args.ae_batch_size,
+        pf_input_mode=args.pf_input_mode,
     )
     validate_ae_training_contract(ae_checkpoint, preprocessing)
     num_classes = int(train_dataset.labels.max()) + 1
